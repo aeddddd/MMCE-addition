@@ -2,7 +2,6 @@ package com.github.aeddddd.mmceaddition.manager;
 
 import appeng.api.storage.data.IAEFluidStack;
 import appeng.fluids.util.IAEFluidTank;
-import appeng.me.GridAccessException;
 import appeng.me.helpers.IGridProxyable;
 import com.github.aeddddd.mmceaddition.MMCEAddition;
 import com.github.aeddddd.mmceaddition.config.MMCEAdditionConfig;
@@ -84,8 +83,8 @@ public final class HatchAdminManager {
 
     private static Class<?> forName(String name) {
         try {
-            return Class.forName(name);
-        } catch (ClassNotFoundException e) {
+            return Class.forName(name, false, HatchAdminManager.class.getClassLoader());
+        } catch (ClassNotFoundException | LinkageError e) {
             return null;
         }
     }
@@ -127,6 +126,7 @@ public final class HatchAdminManager {
         /** 图标物品注册名 + meta（客户端渲染行首图标）。 */
         public String icon = "";
         public int meta;
+        private java.lang.ref.WeakReference<TileEntity> tile;
     }
 
     /**
@@ -147,8 +147,26 @@ public final class HatchAdminManager {
         }
     }
 
+    private static final Map<World, CachedScan> SCANS = new java.util.WeakHashMap<>();
+
+    private static final class CachedScan {
+        final long tick;
+        final int mask, filter, order;
+        final ScanResult result;
+
+        CachedScan(long tick, int mask, int filter, int order, ScanResult result) {
+            this.tick = tick;
+            this.mask = mask;
+            this.filter = filter;
+            this.order = order;
+            this.result = result;
+        }
+    }
+
+    public static void invalidateScans() { SCANS.clear(); }
+
     /**
-     * 扫描世界中所有已加载区块的仓室。
+     * 同维度的相同请求在 10 tick 内共享结果。缓存中仅保存弱引用，操作前再次验证目标。
      *
      * @param world     服务端世界（通常取发送请求的玩家所在维度）
      * @param typeMask  类型筛选掩码（{@link HatchType#bit()} 组合，{@link HatchType#ALL_MASK} 为全部）
@@ -156,17 +174,24 @@ public final class HatchAdminManager {
      * @param sortBy    排序方式（{@link #SORT_TYPE}/{@link #SORT_BUFFERED}/{@link #SORT_TICK_TIME}）
      */
     public static ScanResult scan(World world, int typeMask, int netFilter, int sortBy) {
+        long now = world.getTotalWorldTime();
+        CachedScan previous = SCANS.get(world);
+        if (previous != null && previous.mask == typeMask && previous.filter == netFilter && previous.order == sortBy
+                && now >= previous.tick && now - previous.tick < 10) return previous.result;
         List<Entry> entries = new ArrayList<>();
         if (!(world.getChunkProvider() instanceof ChunkProviderServer)) {
             return new ScanResult(entries, 0);
         }
-        HatchProfiler.INSTANCE.cleanInvalid();
+        Comparator<Entry> order = orderBy(sortBy);
+        java.util.PriorityQueue<Entry> best = new java.util.PriorityQueue<>(MAX_ENTRIES, order.reversed());
+        int total = 0;
         ChunkProviderServer provider = (ChunkProviderServer) world.getChunkProvider();
         int dim = world.provider.getDimension();
         int onlineCount = 0;
         int offlineCount = 0;
         for (Chunk chunk : provider.getLoadedChunks()) {
             for (TileEntity te : chunk.getTileEntityMap().values()) {
+                if (te.isInvalid()) continue;
                 HatchType type = classify(te);
                 if (type == null || (typeMask & type.bit()) == 0) {
                     continue;
@@ -178,74 +203,91 @@ public final class HatchAdminManager {
                 } else if (net == 0) {
                     offlineCount++;
                 }
-                if (netFilter == NET_ONLINE && net != 1) {
-                    continue;
+                if (!matchesNetwork(netFilter, net)) continue;
+                total++;
+                // 性能页在截断前只读计时值，跳过不可能入榜的仓室的库存与显示名计算。
+                if (sortBy == SORT_TICK_TIME && best.size() == MAX_ENTRIES) {
+                    long avg = HatchProfiler.INSTANCE.avgNanos(te);
+                    Entry last = best.peek();
+                    if (avg < last.avgNanos || avg == last.avgNanos && te.getPos().toLong() >= last.pos.toLong()) continue;
                 }
-                if (netFilter == NET_OFFLINE && net != 0) {
-                    continue;
+                Entry entry = buildEntry(world, te, dim, type, net);
+                if (best.size() == MAX_ENTRIES) {
+                    if (order.compare(entry, best.peek()) >= 0) continue;
+                    best.poll();
                 }
-                entries.add(buildEntry(world, te, dim, type, net));
+                best.add(entry);
             }
         }
-        sort(entries, sortBy);
-        int total = entries.size();
-        if (total > MAX_ENTRIES) {
-            entries = new ArrayList<>(entries.subList(0, MAX_ENTRIES));
-        }
+        entries.addAll(best);
+        entries.sort(order);
         ScanResult result = new ScanResult(entries, total);
         result.onlineCount = onlineCount;
         result.offlineCount = offlineCount;
+        SCANS.put(world, new CachedScan(now, typeMask, netFilter, sortBy, result));
         return result;
     }
 
-    /**
-     * 批量切换自动 IO。返回实际切换的仓室数量。
-     *
-     * @param typeMask 作用的类型掩码（只影响支持自动 IO 的仓室）
-     * @param enable   目标状态
-     */
-    public static int applyAutoIO(World world, int typeMask, boolean enable) {
-        int changed = 0;
-        for (TileEntity te : collectMatching(world, typeMask)) {
-            if (te instanceof IAutoIOControllable) {
-                ((IAutoIOControllable) te).mmceaddition$setAutoIOEnabled(enable);
-                te.markDirty();
+    /** 每人仅保留最近一次实际下发的列表。弱引用避免阻止玩家、区块或世界卸载。 */
+    private static final Map<EntityPlayerMP, Selection> VIEWS = new java.util.WeakHashMap<>();
+    private static long nextView;
+
+    public static final class Selection {
+        public final int mask, filter, order, dimension;
+        public final long id = ++nextView;
+        private final long created;
+        private final List<java.lang.ref.WeakReference<TileEntity>> tiles = new ArrayList<>();
+
+        private Selection(World world, ScanResult result, int mask, int filter, int order) {
+            this.mask = mask;
+            this.filter = filter;
+            this.order = order;
+            this.dimension = world.provider.getDimension();
+            this.created = world.getTotalWorldTime();
+            for (Entry entry : result.entries) tiles.add(entry.tile);
+        }
+
+        /** 仅允许选中的一行或本次下发的所有行；失效、替换或不再符合筛选条件的方块跳过。 */
+        public int apply(World world, int selected, Boolean autoIO) {
+            if (dimension != world.provider.getDimension() || selected < -1 || selected >= tiles.size()) return 0;
+            SCANS.remove(world);
+            int changed = 0;
+            for (int i = selected < 0 ? 0 : selected; i < (selected < 0 ? tiles.size() : selected + 1); i++) {
+                TileEntity tile = tiles.get(i).get();
+                if (tile == null || tile.isInvalid() || tile.getWorld() != world || !world.isBlockLoaded(tile.getPos())
+                        || world.getTileEntity(tile.getPos()) != tile || !matchesNetwork(filter, networkState(tile))) continue;
+                if (autoIO == null) {
+                    if (!clearBuffer(tile)) continue;
+                } else {
+                    if (!(tile instanceof IAutoIOControllable)) continue;
+                    IAutoIOControllable control = (IAutoIOControllable) tile;
+                    if (control.mmceaddition$isAutoIOEnabled() == autoIO) continue;
+                    control.mmceaddition$setAutoIOEnabled(autoIO);
+                }
+                tile.markDirty();
                 changed++;
             }
+            return changed;
         }
-        return changed;
     }
 
-    /**
-     * 批量清空缓存（本模组 Long 缓冲、MMCE 物品/流体/能源仓内容）。返回清空的仓室数量。
-     */
-    public static int clearBuffers(World world, int typeMask) {
-        int cleared = 0;
-        for (TileEntity te : collectMatching(world, typeMask)) {
-            if (clearBuffer(te)) {
-                te.markDirty();
-                cleared++;
-            }
-        }
-        return cleared;
+    public static long remember(EntityPlayerMP player, ScanResult result, int mask, int filter, int order) {
+        Selection view = new Selection(player.getServerWorld(), result, mask, filter, order);
+        VIEWS.put(player, view);
+        return view.id;
     }
 
-    /** 收集世界中所有匹配类型掩码的仓室 TileEntity。 */
-    private static List<TileEntity> collectMatching(World world, int typeMask) {
-        List<TileEntity> out = new ArrayList<>();
-        if (!(world.getChunkProvider() instanceof ChunkProviderServer)) {
-            return out;
-        }
-        ChunkProviderServer provider = (ChunkProviderServer) world.getChunkProvider();
-        for (Chunk chunk : provider.getLoadedChunks()) {
-            for (TileEntity te : chunk.getTileEntityMap().values()) {
-                HatchType type = classify(te);
-                if (type != null && (typeMask & type.bit()) != 0) {
-                    out.add(te);
-                }
-            }
-        }
-        return out;
+    @Nullable
+    public static Selection consume(EntityPlayerMP player, long id) {
+        Selection view = VIEWS.get(player);
+        if (view == null || view.id != id || player.dimension != view.dimension) return null;
+        VIEWS.remove(player);
+        long age = player.getServerWorld().getTotalWorldTime() - view.created;
+        return age >= 0 && age <= 1200 ? view : null;
+    }
+
+    static boolean matchesNetwork(int filter, int network) {
+        return filter == NET_ALL || filter == NET_ONLINE && network == 1 || filter == NET_OFFLINE && network == 0;
     }
 
     /** 仓室分类。注意判断顺序：本模组与 ME 总线先于 MMCE 基类，控制器最后兜底。 */
@@ -274,6 +316,7 @@ public final class HatchAdminManager {
     /** 构建单个条目快照。 */
     private static Entry buildEntry(World world, TileEntity te, int dim, HatchType type, byte net) {
         Entry entry = new Entry();
+        entry.tile = new java.lang.ref.WeakReference<>(te);
         entry.pos = te.getPos();
         entry.dim = dim;
         entry.type = type;
@@ -300,10 +343,7 @@ public final class HatchAdminManager {
             return -1;
         }
         try {
-            ((IGridProxyable) te).getProxy().getGrid();
-            return 1;
-        } catch (GridAccessException e) {
-            return 0;
+            return (byte) (((IGridProxyable) te).getProxy().isActive() ? 1 : 0);
         } catch (Exception e) {
             return 0;
         }
@@ -319,16 +359,16 @@ public final class HatchAdminManager {
         }
         if (te instanceof TileMEOutputAssembly) {
             TileMEOutputAssembly assembly = (TileMEOutputAssembly) te;
-            return assembly.getBufferedItemAmount() + assembly.getBufferedFluidAmount();
+            return total(assembly.getBufferedItemAmount(), assembly.getBufferedFluidAmount());
         }
         if (te instanceof TileInputAssembly) {
             TileInputAssembly assembly = (TileInputAssembly) te;
-            return assembly.getBufferedItemAmount() + assembly.getBufferedFluidAmount();
+            return total(assembly.getBufferedItemAmount(), assembly.getBufferedFluidAmount());
         }
         if (te instanceof TileMEPatternAssembly) {
             TileMEPatternAssembly assembly = (TileMEPatternAssembly) te;
-            return assembly.getTotalBufferedInputItems() + assembly.getTotalBufferedInputFluids()
-                    + assembly.getTotalBufferedOutputItems() + assembly.getTotalBufferedOutputFluids();
+            return total(total(assembly.getTotalBufferedInputItems(), assembly.getTotalBufferedInputFluids()),
+                    total(assembly.getTotalBufferedOutputItems(), assembly.getTotalBufferedOutputFluids()));
         }
         if (te instanceof MEItemBus) {
             return countInventory(((MEItemBus) te).getInternalInventory());
@@ -359,6 +399,10 @@ public final class HatchAdminManager {
         return -1;
     }
 
+    private static long total(long a, long b) {
+        return Long.MAX_VALUE - a < b ? Long.MAX_VALUE : a + b;
+    }
+
     private static long countInventory(@Nullable IOInventory inv) {
         if (inv == null) {
             return 0;
@@ -378,7 +422,7 @@ public final class HatchAdminManager {
         for (int i = 0; i < tanks.getSlots(); i++) {
             IAEFluidStack stack = tanks.getFluidInSlot(i);
             if (stack != null) {
-                sum += stack.getStackSize();
+                sum = total(sum, stack.getStackSize());
             }
         }
         return sum;
@@ -409,16 +453,17 @@ public final class HatchAdminManager {
         if (te instanceof TileInputAssembly) {
             TileInputAssembly assembly = (TileInputAssembly) te;
             cleared = !assembly.getItemBuffer().isEmpty() || !assembly.getFluidBuffer().isEmpty();
-            assembly.getItemBuffer().clear();
-            assembly.getFluidBuffer().clear();
+            assembly.clearInputs();
             return cleared;
         }
         if (te instanceof TileMEPatternAssembly) {
             for (PatternAssemblySlot slot : ((TileMEPatternAssembly) te).getSlots()) {
                 cleared |= !slot.getInputItemBuffer().isEmpty() || !slot.getInputFluidBuffer().isEmpty()
                         || !slot.getOutputItemBuffer().isEmpty() || !slot.getOutputFluidBuffer().isEmpty();
-                slot.getInputItemBuffer().clear();
-                slot.getInputFluidBuffer().clear();
+                synchronized (slot.getInputItemHandler()) {
+                    slot.getInputItemHandler().clear();
+                    slot.getInputFluidBuffer().clear();
+                }
                 slot.getOutputItemBuffer().clear();
                 slot.getOutputFluidBuffer().clear();
             }
@@ -447,8 +492,8 @@ public final class HatchAdminManager {
             for (IFluidTankProperties tank : fluidHandler.getTankProperties()) {
                 FluidStack contents = tank.getContents();
                 if (contents != null && contents.amount > 0) {
-                    cleared = true;
-                    fluidHandler.drain(contents, true);
+                    FluidStack removed = fluidHandler.drain(contents, true);
+                    cleared |= removed != null && removed.amount > 0;
                 }
             }
             return cleared;
@@ -470,20 +515,21 @@ public final class HatchAdminManager {
         return cleared;
     }
 
-    private static void sort(List<Entry> entries, int sortBy) {
+    private static Comparator<Entry> orderBy(int sortBy) {
+        Comparator<Entry> order;
         switch (sortBy) {
             case SORT_BUFFERED:
-                entries.sort(Comparator.comparingLong((Entry e) -> e.buffered).reversed());
+                order = Comparator.comparingLong((Entry e) -> e.buffered).reversed();
                 break;
             case SORT_TICK_TIME:
-                entries.sort(Comparator.comparingLong((Entry e) -> e.avgNanos).reversed());
+                order = Comparator.comparingLong((Entry e) -> e.avgNanos).reversed();
                 break;
             case SORT_TYPE:
             default:
-                entries.sort(Comparator.comparingInt((Entry e) -> e.type.ordinal())
-                        .thenComparing(e -> e.name));
+                order = Comparator.comparingInt((Entry e) -> e.type.ordinal()).thenComparing(e -> e.name);
                 break;
         }
+        return order.thenComparingLong(e -> e.pos.toLong());
     }
 
     // ==================== 服务端权威校验（网络包入口用） ====================
@@ -517,6 +563,13 @@ public final class HatchAdminManager {
     /** 上次清理限流表的总世界时间。 */
     private static long lastTrimTick = -RATE_TRIM_INTERVAL;
 
+    public static void reset() {
+        invalidateScans();
+        VIEWS.clear();
+        RATE_TABLE.clear();
+        lastTrimTick = -RATE_TRIM_INTERVAL;
+    }
+
     /**
      * 发送者是否手持仓室管理工具（主手或副手任一即可）。
      * <p>
@@ -528,6 +581,16 @@ public final class HatchAdminManager {
         }
         return isAdminTool(player.getHeldItem(EnumHand.MAIN_HAND))
                 || isAdminTool(player.getHeldItem(EnumHand.OFF_HAND));
+    }
+
+    /** 全维度操作会影响其他玩家的仓室，专服默认需要管理员权限。 */
+    public static boolean mayManage(EntityPlayerMP player) {
+        if (!isHoldingAdminTool(player) || player.isSpectator()) return false;
+        int level = MMCEAdditionConfig.hatchAdminPermissionLevel;
+        if (level <= 0 || !player.getServerWorld().getMinecraftServer().isDedicatedServer()
+                || player.canUseCommand(level, "mmceaddition")) return true;
+        player.sendStatusMessage(new net.minecraft.util.text.TextComponentTranslation("gui.hatchadmin.denied"), true);
+        return false;
     }
 
     private static boolean isAdminTool(@Nullable ItemStack stack) {

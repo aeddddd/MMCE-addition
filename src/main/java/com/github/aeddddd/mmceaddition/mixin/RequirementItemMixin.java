@@ -31,6 +31,9 @@ public abstract class RequirementItemMixin {
     public float chance;
 
     @Shadow
+    protected abstract int applyModifierAmount(RecipeCraftingContext context, boolean random);
+
+    @Shadow
     private int doItemIOInternal(List<ProcessingComponent<?>> components, RecipeCraftingContext context,
                                  int maxMultiplier, List<AdvancedItemModifier> itemModifiers, ResultChance chance) {
         throw new AssertionError("Shadow method");
@@ -60,6 +63,16 @@ public abstract class RequirementItemMixin {
         if (mmceaddition$isNonConsumedInput()) {
             cir.setReturnValue(doItemIOInternal(components, context, 1, Collections.emptyList(), ResultChance.GUARANTEED) >= 1
                     ? maxParallelism : 0);
+            return;
         }
+        // MMCE 2.3.2 consumeAllItems / insertAllItems 内部直接执行 int 乘法。
+        // 先用修饰后的每份上界限制试算，不能等乘积已经溢出后再截断结果。
+        RequirementItem item = (RequirementItem) (Object) this;
+        if (maxParallelism <= 1 || item.isParallelizeUnaffected()) return;
+        int amount = applyModifierAmount(context, false);
+        if (amount <= 1 || maxParallelism <= Integer.MAX_VALUE / amount) return;
+        int safe = Integer.MAX_VALUE / amount;
+        cir.setReturnValue(item.getActionType() == IOType.OUTPUT && item.isIgnoreOutputCheck() ? safe
+                : doItemIOInternal(components, context, safe, Collections.emptyList(), ResultChance.GUARANTEED));
     }
 }

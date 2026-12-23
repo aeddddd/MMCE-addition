@@ -21,21 +21,25 @@ import net.minecraftforge.fml.common.network.simpleimpl.MessageContext;
 public class PktMEPatternAssemblyReturn implements IMessage {
 
     private BlockPos pos;
+    private int windowId;
 
     public PktMEPatternAssemblyReturn() {
     }
 
-    public PktMEPatternAssemblyReturn(BlockPos pos) {
+    public PktMEPatternAssemblyReturn(BlockPos pos, int windowId) {
+        this.windowId = windowId;
         this.pos = pos;
     }
 
     @Override
     public void fromBytes(ByteBuf buf) {
+        windowId = buf.readInt();
         pos = BlockPos.fromLong(buf.readLong());
     }
 
     @Override
     public void toBytes(ByteBuf buf) {
+        buf.writeInt(windowId);
         buf.writeLong(pos.toLong());
     }
 
@@ -44,11 +48,11 @@ public class PktMEPatternAssemblyReturn implements IMessage {
         public IMessage onMessage(PktMEPatternAssemblyReturn message, MessageContext ctx) {
             EntityPlayerMP player = ctx.getServerHandler().player;
             player.getServerWorld().addScheduledTask(() -> {
-                if (!(player.openContainer instanceof ContainerMEPatternAssembly)) {
+                if (player.isSpectator() || !(player.openContainer instanceof ContainerMEPatternAssembly)) {
                     return;
                 }
                 ContainerMEPatternAssembly container = (ContainerMEPatternAssembly) player.openContainer;
-                if (!container.getOwner().getPos().equals(message.pos)) {
+                if (container.windowId != message.windowId || !container.getOwner().getPos().equals(message.pos) || !container.canInteractWith(player)) {
                     return;
                 }
                 TileEntity tile = player.world.getTileEntity(message.pos);

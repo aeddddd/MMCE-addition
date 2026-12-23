@@ -26,12 +26,12 @@ import java.util.List;
 /**
  * 虚拟装配台 GUI（AE 风格：浅灰底、蓝灰面板、深蓝描边）。
  * <p>
- * 布局（248x252）：
+ * 布局（248x240）：
  * <ul>
  *   <li>左上：搜索框 (7,15) + 机器列表 (7,29,102x72，7 行，滚轮翻页，点击选中)</li>
  *   <li>右上：材料网格 (115,29,128x72，7 列 x 4 行，多选一候选轮显)，
  *       可装配份数与装配按钮 (170,104)，输出槽 (224,104)</li>
- *   <li>下方：材料缓存 9x2 (8,126，滚轮翻页) + 玩家背包 (8,176)</li>
+ *   <li>下方：材料缓存 9x2 (8,126，滚轮翻页) + 玩家背包 (8,165)</li>
  * </ul>
  * 所有自定义绘制都在前景层进行（背景层只画底图），避免被槽位绘制覆盖。
  */
@@ -59,6 +59,7 @@ public class GuiVirtualAssembler extends GuiContainer {
 
     private int machineScroll = 0;
     private int materialScroll = 0;
+    private boolean selectionPending;
 
     /** 上次关闭 GUI 时的搜索内容与选中机器（客户端静态记忆，重开时恢复）。 */
     private static String lastSearch = "";
@@ -68,7 +69,7 @@ public class GuiVirtualAssembler extends GuiContainer {
         super(container);
         this.container = container;
         this.xSize = 248;
-        this.ySize = 252;
+        this.ySize = 240;
     }
 
     @Override
@@ -145,9 +146,17 @@ public class GuiVirtualAssembler extends GuiContainer {
         String name = machine.getRegistryName().toString();
         container.setSelectedMachine(name);
         lastSelectedMachine = name;
-        PacketHandler.INSTANCE.sendToServer(
-                new PktVirtualAssemblerSelect(container.getOwner().getPos(), name));
+        selectionPending = true;
+        sendSelection();
         materialScroll = 0;
+    }
+
+    private void sendSelection() {
+        // Forge 在 openGui（含 initGui）返回后才赋予窗口编号。
+        if (!selectionPending || container.windowId == 0) return;
+        selectionPending = false;
+        PacketHandler.INSTANCE.sendToServer(new PktVirtualAssemblerSelect(
+                container.getOwner().getPos(), container.windowId, container.getSelectedMachine()));
     }
 
     private DynamicMachine selectedMachine() {
@@ -161,7 +170,10 @@ public class GuiVirtualAssembler extends GuiContainer {
     protected void drawGuiContainerBackgroundLayer(float partialTicks, int mouseX, int mouseY) {
         GlStateManager.color(1.0f, 1.0f, 1.0f, 1.0f);
         mc.getTextureManager().bindTexture(TEXTURE);
-        drawTexturedModalRect(guiLeft, guiTop, 0, 0, xSize, ySize);
+        // 保留完整槽框，压缩两段空白，使整个背包在最小缩放分辨率内可见。
+        drawTexturedModalRect(guiLeft, guiTop, 0, 0, xSize, 161);
+        drawTexturedModalRect(guiLeft, guiTop + 161, 0, 172, xSize, 58);
+        drawTexturedModalRect(guiLeft, guiTop + 219, 0, 233, xSize, 21);
         // 搜索框使用绝对坐标，必须在无平移的背景层绘制（前景层带 guiLeft/guiTop 平移会双重偏移）
         searchField.drawTextBox();
     }
@@ -173,12 +185,12 @@ public class GuiVirtualAssembler extends GuiContainer {
         drawMaterialGrid();
 
         fontRenderer.drawString(I18n.format("gui.virtualassembler.buffer"), BUF_X, BUF_Y - 10, 0x404040);
-        fontRenderer.drawString(I18n.format("gui.virtualassembler.inventory"), 8, 166, 0x404040);
+        fontRenderer.drawString(I18n.format("gui.virtualassembler.inventory"), 178, 165, 0x404040);
 
         // 可装配份数（服务端同步；32767 为同步上限，显示为 32767+）
         int k = container.getAssembleCount();
         String info = I18n.format("gui.virtualassembler.available", k) + (k >= 32767 ? "+" : "");
-        fontRenderer.drawString(info, MAT_X, 108, k > 0 ? 0x1B7A1B : 0x808080);
+        fontRenderer.drawString(fontRenderer.trimStringToWidth(info, 168), 8, 106, k > 0 ? 0x1B7A1B : 0x808080);
 
         // 选中机器的可载入升级位（装配时缓存槽中的升级方块自动替换式顶替并记录）
         DynamicMachine machine = selectedMachine();
@@ -198,8 +210,8 @@ public class GuiVirtualAssembler extends GuiContainer {
                     sb.append(entry.getKey()).append(" x").append(entry.getValue());
                 }
                 String line = fontRenderer.trimStringToWidth(
-                        I18n.format("gui.virtualassembler.upgrades", sb.toString()), 128);
-                fontRenderer.drawString(line, MAT_X, 118, 0x606060);
+                        I18n.format("gui.virtualassembler.upgrades", sb.toString()), 170 - MAT_X);
+                fontRenderer.drawString(line, MAT_X, 116, 0x606060);
             }
         }
     }
@@ -334,9 +346,10 @@ public class GuiVirtualAssembler extends GuiContainer {
     @Override
     protected void actionPerformed(GuiButton button) {
         if (button.id == 0) {
+            sendSelection();
             // shift = 装配最大份数
             PacketHandler.INSTANCE.sendToServer(
-                    new PktVirtualAssemble(container.getOwner().getPos(), isShiftKeyDown()));
+                    new PktVirtualAssemble(container.getOwner().getPos(), container.windowId, isShiftKeyDown()));
         }
     }
 
@@ -382,13 +395,14 @@ public class GuiVirtualAssembler extends GuiContainer {
             offset = Math.max(0, Math.min(container.getMaxBufferScrollOffset(), offset));
             container.setBufferScrollOffset(offset);
             PacketHandler.INSTANCE.sendToServer(
-                    new PktVirtualAssemblerScroll(container.getOwner().getPos(), offset));
+                    new PktVirtualAssemblerScroll(container.getOwner().getPos(), container.windowId, offset));
         }
     }
 
     @Override
     public void updateScreen() {
         super.updateScreen();
+        sendSelection();
         searchField.updateCursorCounter();
     }
 

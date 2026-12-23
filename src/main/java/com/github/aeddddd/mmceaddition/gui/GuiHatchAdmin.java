@@ -24,7 +24,6 @@ import net.minecraftforge.fml.relauncher.SideOnly;
 import org.lwjgl.input.Mouse;
 
 import java.io.IOException;
-import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -58,6 +57,7 @@ public class GuiHatchAdmin extends GuiScreen {
 
     /** 框架取样区（guicontroller_large.png）：四角/四边/填充。 */
     private static final int FRAME = 4;
+    private static final ResourceLocation WINDOW = new ResourceLocation("mmceaddition", "textures/gui/admin_frame.png");
     /** 深色面板取样区：顶暗边 #373737、填充 #151515、右/底亮边 #FFFFFF。 */
     private static final int PANEL_TOP_U = 8, PANEL_TOP_V = 7;
     private static final int PANEL_FILL_U = 50, PANEL_FILL_V = 60;
@@ -142,6 +142,46 @@ public class GuiHatchAdmin extends GuiScreen {
     private int selectedIndex = -1;
     /** 是否已发起过首次扫描请求（避免 resize 重复请求）。 */
     private boolean requested;
+    private long activeView, waitingForChange;
+    private int retryTicks;
+    private int retries;
+    private int confirmTicks;
+    private boolean waiting;
+
+    private int requestedMask() { return tab == 1 ? HatchType.ALL_MASK : TYPE_MASKS[typePreset]; }
+    private int requestedNet() { return tab == 1 ? HatchAdminManager.NET_ALL : netFilter; }
+    private int requestedOrder() { return tab == 1 ? HatchAdminManager.SORT_TICK_TIME : sortBy; }
+
+    private boolean ready() {
+        return !waiting && activeView != 0 && activeView == HatchAdminClientData.viewId && mc.player != null
+                && HatchAdminClientData.dimension == mc.player.dimension && requestedMask() == HatchAdminClientData.mask
+                && requestedNet() == HatchAdminClientData.filter && requestedOrder() == HatchAdminClientData.order;
+    }
+
+    @Override
+    public void updateScreen() {
+        super.updateScreen();
+        if (confirmTicks > 0 && --confirmTicks == 0) rebuildButtons();
+        if (HatchAdminClientData.viewId != waitingForChange && HatchAdminClientData.viewId != activeView) {
+            activeView = HatchAdminClientData.viewId;
+            waiting = false;
+            if (ready()) {
+                selectedIndex = -1;
+                confirmTicks = 0;
+                scrollRow = Math.min(scrollRow, Math.max(0, HatchAdminClientData.entries.size() - (tab == 0 ? LIST_VISIBLE : PERF_VISIBLE)));
+                rebuildButtons();
+            } else waiting = true;
+        }
+        // 快速切换筛选时仅重试最新请求，性能页按秒更新；不自动重发写操作。
+        if (waiting && retryTicks > 0 && --retryTicks == 0 && retries-- > 0) {
+            retryTicks = 25;
+            PacketHandler.INSTANCE.sendToServer(new PktHatchAdminRequest(requestedMask(), requestedNet(), requestedOrder()));
+        }
+        else if (!waiting && tab == 1 && --retryTicks <= 0) {
+            retryTicks = 25;
+            PacketHandler.INSTANCE.sendToServer(new PktHatchAdminRequest(requestedMask(), requestedNet(), requestedOrder()));
+        }
+    }
 
     /** 行首图标缓存："icon@meta" → ItemStack。 */
     private final Map<String, ItemStack> iconCache = new HashMap<>();
@@ -187,7 +227,7 @@ public class GuiHatchAdmin extends GuiScreen {
             buttonList.add(new MMButton(BTN_IO_OFF, guiLeft + 74, ay, 60,
                     I18n.format("gui.hatchadmin.io_off")));
             buttonList.add(new MMButton(BTN_CLEAR, guiLeft + 138, ay, 68,
-                    I18n.format("gui.hatchadmin.clear")));
+                    I18n.format(confirmTicks > 0 ? "gui.hatchadmin.confirm" : "gui.hatchadmin.clear")));
             buttonList.add(new MMButton(BTN_HIGHLIGHT, guiLeft + 210, ay, 56,
                     I18n.format("gui.hatchadmin.highlight")));
         } else {
@@ -199,6 +239,10 @@ public class GuiHatchAdmin extends GuiScreen {
 
     @Override
     protected void actionPerformed(GuiButton button) {
+        if (button.id != BTN_CLEAR && confirmTicks > 0) {
+            confirmTicks = 0;
+            rebuildButtons();
+        }
         switch (button.id) {
             case BTN_TAB_LIST:
                 tab = 0;
@@ -210,8 +254,7 @@ public class GuiHatchAdmin extends GuiScreen {
                 tab = 1;
                 scrollRow = 0;
                 rebuildButtons();
-                PacketHandler.INSTANCE.sendToServer(new PktHatchAdminRequest(
-                        HatchType.ALL_MASK, HatchAdminManager.NET_ALL, HatchAdminManager.SORT_TICK_TIME));
+                sendRequest();
                 break;
             case BTN_REFRESH:
                 sendRequest();
@@ -237,21 +280,24 @@ public class GuiHatchAdmin extends GuiScreen {
                 sendRequest();
                 break;
             case BTN_IO_ON:
-                PacketHandler.INSTANCE.sendToServer(
-                        new PktHatchAdminAction(PktHatchAdminAction.ACTION_IO_ON, TYPE_MASKS[typePreset]));
+                apply(PktHatchAdminAction.ACTION_IO_ON);
                 break;
             case BTN_IO_OFF:
-                PacketHandler.INSTANCE.sendToServer(
-                        new PktHatchAdminAction(PktHatchAdminAction.ACTION_IO_OFF, TYPE_MASKS[typePreset]));
+                apply(PktHatchAdminAction.ACTION_IO_OFF);
                 break;
             case BTN_CLEAR:
-                PacketHandler.INSTANCE.sendToServer(
-                        new PktHatchAdminAction(PktHatchAdminAction.ACTION_CLEAR_BUFFERS, TYPE_MASKS[typePreset]));
+                if (!ready() || HatchAdminClientData.entries.isEmpty()) break;
+                if (confirmTicks == 0) {
+                    confirmTicks = 100;
+                    rebuildButtons();
+                } else apply(PktHatchAdminAction.ACTION_CLEAR_BUFFERS);
                 break;
             case BTN_HIGHLIGHT:
-                highlightSelection();
+                if (ready()) highlightSelection();
                 break;
             case BTN_PROFILER:
+                if (!ready()) break;
+                awaitSync();
                 PacketHandler.INSTANCE.sendToServer(
                         new PktHatchProfilerToggle(!HatchAdminClientData.profilerEnabled));
                 break;
@@ -261,8 +307,24 @@ public class GuiHatchAdmin extends GuiScreen {
     }
 
     private void sendRequest() {
-        PacketHandler.INSTANCE.sendToServer(
-                new PktHatchAdminRequest(TYPE_MASKS[typePreset], netFilter, sortBy));
+        awaitSync();
+        PacketHandler.INSTANCE.sendToServer(new PktHatchAdminRequest(requestedMask(), requestedNet(), requestedOrder()));
+    }
+
+    private void awaitSync() {
+        waitingForChange = HatchAdminClientData.viewId;
+        activeView = 0;
+        waiting = true;
+        retries = 2;
+        retryTicks = 25;
+        confirmTicks = 0;
+        rebuildButtons();
+    }
+
+    private void apply(int action) {
+        if (!ready() || HatchAdminClientData.entries.isEmpty()) return;
+        PacketHandler.INSTANCE.sendToServer(new PktHatchAdminAction(action, activeView, selectedIndex));
+        awaitSync();
     }
 
     /** 高亮：选中条目；按住 Shift 时高亮当前列表全部条目（仅同维度）。 */
@@ -306,17 +368,27 @@ public class GuiHatchAdmin extends GuiScreen {
         fontRenderer.drawString(I18n.format("gui.hatchadmin.title"),
                 guiLeft + 10, guiTop + 6, COLOR_TITLE);
 
-        if (tab == 0) {
+        if (!ready()) {
+            drawCenteredString(fontRenderer, I18n.format(retryTicks == 0 ? "gui.hatchadmin.timeout" : "gui.hatchadmin.loading"),
+                    guiLeft + W / 2, guiTop + 100, COLOR_TITLE);
+        } else if (tab == 0) {
             drawListTab(mouseX, mouseY);
         } else {
             drawPerfTab(mouseX, mouseY);
+            if (mouseY >= guiTop + 95 && mouseY < guiTop + 106 && mouseX >= guiLeft + 150 && mouseX < guiLeft + 310) {
+                long[] s = HatchAdminClientData.inputStats;
+                drawHoveringText(java.util.Arrays.asList(I18n.format("gui.hatchadmin.input.requests", s[2], s[3]),
+                        I18n.format("gui.hatchadmin.input.amounts", s[4], s[5], s[7]),
+                        I18n.format("gui.hatchadmin.input.rate", s[8], s[9],
+                                s[10] == 0 ? "-" : Math.round(100.0 * (s[10] - s[11]) / s[10]) + "%")), mouseX, mouseY);
+            }
         }
         super.drawScreen(mouseX, mouseY, partialTicks);
     }
 
-    /** 窗口框架：MMCE 控制器 GUI 的四角/四边/填充 9-patch。 */
+    /** 和其他仓室共用圆角风格，内部控件继续使用 MMCE 纹理。 */
     private void drawWindow() {
-        mc.getTextureManager().bindTexture(TEXTURE);
+        mc.getTextureManager().bindTexture(WINDOW);
         drawTexturedModalRect(guiLeft, guiTop, 0, 0, FRAME, FRAME);
         drawTexturedModalRect(guiLeft + W - FRAME, guiTop, 172, 0, FRAME, FRAME);
         drawTexturedModalRect(guiLeft, guiTop + H - FRAME, 0, 209, FRAME, FRAME);
@@ -326,6 +398,7 @@ public class GuiHatchAdmin extends GuiScreen {
         stretch(guiLeft, guiTop + FRAME, 0, 4, FRAME, H - FRAME * 2);
         stretch(guiLeft + W - FRAME, guiTop + FRAME, 172, 4, FRAME, H - FRAME * 2);
         stretch(guiLeft + FRAME, guiTop + FRAME, 4, 4, W - FRAME * 2, H - FRAME * 2);
+        mc.getTextureManager().bindTexture(TEXTURE);
     }
 
     /** 深色面板（列表/曲线/Top 区域底色）。 */
@@ -368,6 +441,11 @@ public class GuiHatchAdmin extends GuiScreen {
                         + I18n.format("gui.hatchadmin.net_counts",
                         HatchAdminClientData.onlineCount, HatchAdminClientData.offlineCount),
                 guiLeft + 10, guiTop + 214, COLOR_TITLE);
+        int targets = selectedIndex < 0 ? entries.size() : 1;
+        String scope = I18n.format(confirmTicks > 0 ? "gui.hatchadmin.warning"
+                : selectedIndex < 0 ? "gui.hatchadmin.scope_list" : "gui.hatchadmin.scope_selected", targets);
+        fontRenderer.drawString(fontRenderer.trimStringToWidth(scope, 300), guiLeft + 10, guiTop + 225,
+                confirmTicks > 0 ? 0xA00000 : COLOR_TITLE);
     }
 
     /** 单行：选中底色 + 图标 + 名称行 + [维度] 坐标/状态行。 */
@@ -448,18 +526,21 @@ public class GuiHatchAdmin extends GuiScreen {
         fontRenderer.drawString(I18n.format("gui.hatchadmin.perf.registered",
                 reg[0], reg[1], reg[2], reg[3], dirty[0], dirty[1], dirty[2], dirty[3]),
                 x, y + 30, COLOR_TITLE);
-        fontRenderer.drawString(I18n.format("gui.hatchadmin.perf.network",
-                HatchAdminClientData.onlineCount, HatchAdminClientData.offlineCount),
+        long[] s = HatchAdminClientData.inputStats;
+        String summary = fontRenderer.trimStringToWidth(I18n.format("gui.hatchadmin.input", s[0], s[1], s[6]), 160);
+        fontRenderer.drawString(fontRenderer.trimStringToWidth(I18n.format("gui.hatchadmin.perf.network",
+                HatchAdminClientData.onlineCount, HatchAdminClientData.offlineCount), 296 - fontRenderer.getStringWidth(summary)),
                 x, y + 40, COLOR_TITLE);
+        fontRenderer.drawString(summary, x + 300 - fontRenderer.getStringWidth(summary), y + 40, COLOR_TITLE);
 
         // ---- 变化曲线 ----
         int px = guiLeft + 7, py = guiTop + CHART_PANEL_Y, pw = 306;
         drawPanel(px, py, pw, CHART_PANEL_H);
         int chartW = pw - 4;
-        drawChart(px + 2, py + 2, chartW, 15, toDoubles(HatchAdminClientData.serverTickHistory, 1000.0),
+        drawChart(px + 2, py + 2, chartW, 15, HatchAdminClientData.serverChart,
                 0.35F, 0.9F, 0.35F,
                 I18n.format("gui.hatchadmin.chart.server"), "ms");
-        drawChart(px + 2, py + 19, chartW, 15, toDoubles(HatchAdminClientData.mgrCycleHistory, 1.0),
+        drawChart(px + 2, py + 19, chartW, 15, HatchAdminClientData.cycleChart,
                 1.0F, 0.8F, 0.2F,
                 I18n.format("gui.hatchadmin.chart.cycle"), "µs");
         long[] hatchHistory = HatchAdminClientData.profilerNanosHistory;
@@ -468,16 +549,15 @@ public class GuiHatchAdmin extends GuiScreen {
                     + " §8- " + I18n.format("gui.hatchadmin.chart.closed");
             fontRenderer.drawString(closed, px + 4, py + 39, COLOR_INFO);
         } else {
-            drawChart(px + 2, py + 36, chartW, 15, toDoubles(hatchHistory, 1000.0),
+            drawChart(px + 2, py + 36, chartW, 15, HatchAdminClientData.hatchChart,
                     0.9F, 0.45F, 0.9F,
                     I18n.format("gui.hatchadmin.chart.hatch"), "µs/s");
         }
 
-        // ---- 耗时 Top 面板（客户端按平均耗时降序） ----
+        // 服务端按平均耗时降序截取前 512 个。
         int ty = guiTop + PERF_TOP_PANEL_Y;
         drawPanel(guiLeft + 7, ty, 306, PERF_TOP_PANEL_H);
-        List<PktHatchAdminSync.EntryData> top = new ArrayList<>(HatchAdminClientData.entries);
-        top.sort((a, b) -> Long.compare(b.avgNanos, a.avgNanos));
+        List<PktHatchAdminSync.EntryData> top = HatchAdminClientData.entries;
         if (!HatchAdminClientData.profilerEnabled) {
             String hint = I18n.format("gui.hatchadmin.profiler_hint");
             fontRenderer.drawString(fontRenderer.trimStringToWidth(hint, 298),
@@ -521,30 +601,16 @@ public class GuiHatchAdmin extends GuiScreen {
                 formatPlain(max) + unit), x + 2, y + 1, COLOR_INFO);
     }
 
-    private static double[] toDoubles(int[] data, double scale) {
-        double[] out = new double[data.length];
-        for (int i = 0; i < data.length; i++) {
-            out[i] = data[i] / scale;
-        }
-        return out;
-    }
-
-    private static double[] toDoubles(long[] data, double scale) {
-        double[] out = new double[data.length];
-        for (int i = 0; i < data.length; i++) {
-            out[i] = data[i] / scale;
-        }
-        return out;
-    }
-
     // ==================== 交互 ====================
 
     @Override
     protected void mouseClicked(int mouseX, int mouseY, int mouseButton) throws IOException {
         if (tab == 0) {
             int row = rowAt(mouseX, mouseY, LIST_PANEL_X, LIST_PANEL_Y, LIST_PANEL_W, LIST_PANEL_H);
-            if (row >= 0 && scrollRow + row < HatchAdminClientData.entries.size()) {
-                selectedIndex = scrollRow + row;
+            if (ready() && row >= 0 && row < LIST_VISIBLE && scrollRow + row < HatchAdminClientData.entries.size()) {
+                selectedIndex = selectedIndex == scrollRow + row ? -1 : scrollRow + row;
+                confirmTicks = 0;
+                rebuildButtons();
                 return;
             }
         }

@@ -1,5 +1,6 @@
 package com.github.aeddddd.mmceaddition.tile;
 
+import com.github.aeddddd.mmceaddition.util.FluidVariant;
 import appeng.api.AEApi;
 import appeng.api.networking.IGrid;
 import appeng.api.networking.crafting.ICraftingPatternDetails;
@@ -34,23 +35,18 @@ import com.github.aeddddd.mmceaddition.manager.MEAsyncOutputManager;
 import com.github.aeddddd.mmceaddition.tile.provider.AssemblyResourceComponents;
 import com.github.aeddddd.mmceaddition.tile.slot.PatternAssemblySlot;
 import com.github.aeddddd.mmceaddition.util.ItemVariant;
-import com.github.aeddddd.mmceaddition.util.LongBufferFluidHandler;
 import com.github.aeddddd.mmceaddition.util.LongBufferItemHandler;
 import com.github.aeddddd.mmceaddition.util.LongFluidBuffer;
-import com.github.aeddddd.mmceaddition.util.LongInputFluidHandler;
 import com.github.aeddddd.mmceaddition.util.LongInputItemHandler;
 import com.github.aeddddd.mmceaddition.util.LongItemBuffer;
-import github.kasuminova.mmce.common.event.Phase;
 import github.kasuminova.mmce.common.event.machine.MachineEvent;
 import github.kasuminova.mmce.common.event.machine.MachineStructureUpdateEvent;
-import github.kasuminova.mmce.common.event.recipe.RecipeCheckEvent;
-import github.kasuminova.mmce.common.event.recipe.RecipeFailureEvent;
-import github.kasuminova.mmce.common.event.recipe.RecipeFinishEvent;
-import github.kasuminova.mmce.common.event.recipe.RecipeStartEvent;
-import github.kasuminova.mmce.common.event.recipe.RecipeTickEvent;
 import appeng.api.implementations.ICraftingPatternItem;
 import github.kasuminova.mmce.common.tile.base.MEMachineComponent;
+import hellfirepvp.modularmachinery.common.crafting.MachineRecipe;
+import hellfirepvp.modularmachinery.common.crafting.helper.ComponentRequirement;
 import hellfirepvp.modularmachinery.common.crafting.helper.ProcessingComponent;
+import hellfirepvp.modularmachinery.common.crafting.helper.ComponentSelectorTag;
 import hellfirepvp.modularmachinery.common.crafting.requirement.RequirementCatalyst;
 import hellfirepvp.modularmachinery.common.crafting.requirement.RequirementFluid;
 import hellfirepvp.modularmachinery.common.crafting.requirement.RequirementIngredientArray;
@@ -75,21 +71,21 @@ import net.minecraftforge.fluids.capability.CapabilityFluidHandler;
 import net.minecraftforge.fluids.capability.IFluidHandler;
 import net.minecraftforge.items.CapabilityItemHandler;
 import net.minecraftforge.items.IItemHandlerModifiable;
-import org.apache.commons.lang3.tuple.Pair;
 
 import javax.annotation.Nonnull;
 import javax.annotation.Nullable;
 import java.util.*;
+import java.util.function.IntSupplier;
 
 /**
  * ME 样板总成 TileEntity。
  * <p>
  * 核心特性：
  * <ul>
- *   <li>36 个样板槽，每个槽独立输入/输出 Long 缓冲</li>
+ *   <li>360 个样板槽，每个槽独立输入/输出 Long 缓冲</li>
  *   <li>每个槽 12 个独立催化剂物品槽（中键点击样板槽显示）</li>
  *   <li>输出缓冲由 {@link MEAsyncOutputManager} 批量注入 AE</li>
- *   <li>通过 Mixin + ThreadLocal 实现检查期隔离</li>
+ *   <li>每个配方上下文独立选槽，同一轮的检查、消耗、产出使用同一槽</li>
  * </ul>
  */
 public class TileMEPatternAssembly extends MEMachineComponent
@@ -100,10 +96,12 @@ public class TileMEPatternAssembly extends MEMachineComponent
                    ICustomNameObject,
                    IInterfaceHost {
 
-    public static final int PATTERNS = 36;
+    public static final int PAGE_SIZE = 36;
+    public static final int PAGES = 10;
+    public static final int PATTERNS = PAGE_SIZE * PAGES;
     public static final int SLOT_CATALYST_COUNT = PatternAssemblySlot.CATALYST_SLOTS;
 
-    // 36 个样板槽（使用 AppEngInternalInventory 保持与原版一致）
+    // 360 个样板槽（使用 AppEngInternalInventory 保持与原版一致）
     protected final AppEngInternalInventory patterns;
 
     /**
@@ -113,7 +111,7 @@ public class TileMEPatternAssembly extends MEMachineComponent
      */
     private final DualityInterface duality;
 
-    // 36 个 PatternAssemblySlot
+    // 360 个 PatternAssemblySlot
     protected final PatternAssemblySlot[] slots = new PatternAssemblySlot[PATTERNS];
 
     // 样板解析缓存：pattern slot index -> ICraftingPatternDetails
@@ -122,10 +120,7 @@ public class TileMEPatternAssembly extends MEMachineComponent
     // 自定义名称
     private String customName = "";
 
-    // ThreadLocal：当前配方检查时应使用的 slot 索引（检查期隔离）
-    private final ThreadLocal<Integer> activeSlotIndex = ThreadLocal.withInitial(() -> -1);
-
-    // 聚合输入 handler（在检查期会根据 activeSlotIndex 动态切换实际访问的 slot）
+    // 外部自动化与控制器标记组件不持有任何配方的选槽状态。
     private final AggregatedInputItemHandler aggregatedInputItemHandler;
     private final AggregatedInputFluidHandler aggregatedInputFluidHandler;
 
@@ -135,6 +130,14 @@ public class TileMEPatternAssembly extends MEMachineComponent
 
     // 网络 RF 能源处理器：直接代理 AE 网络中存储的 RF（AE2Enhanced 能源通道）
     private final NetworkEnergyHandler energyHandler = new NetworkEnergyHandler();
+
+    // 无标签的内置组件复用；配方上下文另行绑定物品、流体的 providedComponent。
+    private final ProcessingComponent<IItemHandlerModifiable> itemInputComponent;
+    private final ProcessingComponent<IItemHandlerModifiable> itemOutputComponent;
+    private final ProcessingComponent<IFluidHandler> fluidInputComponent;
+    private final ProcessingComponent<IFluidHandler> fluidOutputComponent;
+    private final ProcessingComponent<IEnergyHandlerAsync> energyInputComponent;
+    private final ProcessingComponent<IEnergyHandlerAsync> energyOutputComponent;
 
     @Nonnull
     @Override
@@ -147,10 +150,16 @@ public class TileMEPatternAssembly extends MEMachineComponent
         for (int i = 0; i < PATTERNS; i++) {
             this.slots[i] = new PatternAssemblySlot(i, this);
         }
-        this.aggregatedInputItemHandler = new AggregatedInputItemHandler();
-        this.aggregatedInputFluidHandler = new AggregatedInputFluidHandler();
-        this.aggregatedOutputItemHandler = new AggregatedOutputItemHandler();
-        this.aggregatedOutputFluidHandler = new AggregatedOutputFluidHandler();
+        this.aggregatedInputItemHandler = new AggregatedInputItemHandler(slots, null);
+        this.aggregatedInputFluidHandler = new AggregatedInputFluidHandler(slots, null);
+        this.aggregatedOutputItemHandler = new AggregatedOutputItemHandler(slots, null);
+        this.aggregatedOutputFluidHandler = new AggregatedOutputFluidHandler(slots, null);
+        itemInputComponent = new ProcessingComponent<>(new PatternAssemblyItemInputBus(this), aggregatedInputItemHandler, null);
+        itemOutputComponent = new ProcessingComponent<>(new PatternAssemblyItemOutputBus(this), aggregatedOutputItemHandler, null);
+        fluidInputComponent = new ProcessingComponent<>(new PatternAssemblyFluidInputHatch(this), aggregatedInputFluidHandler, null);
+        fluidOutputComponent = new ProcessingComponent<>(new PatternAssemblyFluidOutputHatch(this), aggregatedOutputFluidHandler, null);
+        energyInputComponent = new ProcessingComponent<>(new PatternAssemblyEnergyHatch(this), energyHandler, null);
+        energyOutputComponent = new ProcessingComponent<>(new PatternAssemblyEnergyOutputHatch(this), energyHandler, null);
         // 与 MMCE 的 MEPatternProvider 相同：proxy 由基类字段初始化，此处已可用
         this.duality = new AssemblyDuality(this.proxy, this);
     }
@@ -160,7 +169,7 @@ public class TileMEPatternAssembly extends MEMachineComponent
      * <p>
      * DualityInterface.getInstalledUpgrades 读的是自身的升级库存（恒空），
      * 而接口终端用它决定每行展示多少个样板槽（9 + 9×N）。
-     * 这里对 PATTERN_EXPANSION 恒报 3，让终端完整展示 36 个样板槽。
+     * 每条终端记录单独展示一页，三张扩展卡对应四行。
      */
     private static class AssemblyDuality extends DualityInterface {
         AssemblyDuality(AENetworkProxy proxy, IInterfaceHost host) {
@@ -195,8 +204,7 @@ public class TileMEPatternAssembly extends MEMachineComponent
 
     @Override
     public int getInstalledUpgrades(appeng.api.config.Upgrades upgrades) {
-        // 与 MEPatternProvider 一致：视为满配 PATTERN_EXPANSION，终端展示全部 36 个样板槽
-        return 3;
+        return upgrades == appeng.api.config.Upgrades.PATTERN_EXPANSION ? 3 : 0;
     }
 
     @Override
@@ -238,7 +246,7 @@ public class TileMEPatternAssembly extends MEMachineComponent
         // 在 RecipeCraftingContext.updateComponents 阶段，Mixin 会把它展开为
         // 物品输入、物品输出、流体输入、流体输出四个独立组件，
         // 从而让同一个 Tile 同时充当输入仓与输出仓。
-        return new PatternAssemblyItemInputBus(this);
+        return itemInputComponent.getComponent();
     }
 
     public IItemHandlerModifiable getAggregatedInputItemHandler() {
@@ -258,31 +266,26 @@ public class TileMEPatternAssembly extends MEMachineComponent
     }
 
     public hellfirepvp.modularmachinery.common.crafting.helper.ProcessingComponent<IItemHandlerModifiable> createItemInputProcessingComponent() {
-        return new hellfirepvp.modularmachinery.common.crafting.helper.ProcessingComponent<>(
-                new PatternAssemblyItemInputBus(this), aggregatedInputItemHandler, null);
+        return itemInputComponent;
     }
 
     public hellfirepvp.modularmachinery.common.crafting.helper.ProcessingComponent<IItemHandlerModifiable> createItemOutputProcessingComponent() {
-        return new hellfirepvp.modularmachinery.common.crafting.helper.ProcessingComponent<>(
-                new PatternAssemblyItemOutputBus(this), aggregatedOutputItemHandler, null);
+        return itemOutputComponent;
     }
 
     public hellfirepvp.modularmachinery.common.crafting.helper.ProcessingComponent<IFluidHandler> createFluidInputProcessingComponent() {
-        return new hellfirepvp.modularmachinery.common.crafting.helper.ProcessingComponent<>(
-                new PatternAssemblyFluidInputHatch(this), aggregatedInputFluidHandler, null);
+        return fluidInputComponent;
     }
 
     public hellfirepvp.modularmachinery.common.crafting.helper.ProcessingComponent<IFluidHandler> createFluidOutputProcessingComponent() {
-        return new hellfirepvp.modularmachinery.common.crafting.helper.ProcessingComponent<>(
-                new PatternAssemblyFluidOutputHatch(this), aggregatedOutputFluidHandler, null);
+        return fluidOutputComponent;
     }
 
     /**
      * 能源输入组件：让样板总成同时充当能源输入仓，直接消耗网络 RF。
      */
     public hellfirepvp.modularmachinery.common.crafting.helper.ProcessingComponent<IEnergyHandlerAsync> createEnergyInputProcessingComponent() {
-        return new hellfirepvp.modularmachinery.common.crafting.helper.ProcessingComponent<>(
-                new PatternAssemblyEnergyHatch(this), energyHandler, null);
+        return energyInputComponent;
     }
 
     /**
@@ -535,25 +538,11 @@ public class TileMEPatternAssembly extends MEMachineComponent
         // 只要有一项写不进去就整体拒收且不触碰任何缓冲，让 AE2 在后续 tick 重试该订单；
         // 若在写不进去时谎报成功，CPU 会把材料判为已交付而不再重推该订单，
         // 机器却永远等不到材料，形成不可自愈的挂单。
-        if (!slot.canAcceptAll(itemInputs, decodedFluids)) {
+        if (!slot.tryPush(itemInputs, decodedFluids)) {
             if (MMCEAdditionConfig.debugPatternAssembly) {
                 MMCEAddition.LOGGER.warn("MEPatternAssembly at {} 拒收配方推送：slot={}，物品 {} 组，流体 {} 组，原因：{}",
                         getPos(), slotIndex, itemInputs.length, decodedFluids.length,
                         slot.describeRejection(itemInputs, decodedFluids));
-            }
-            return false;
-        }
-
-        boolean itemsAccepted = slot.pushPattern(itemInputs);
-        boolean fluidsAccepted = decodedFluids.length == 0 || slot.pushPatternFluid(decodedFluids);
-        if (!itemsAccepted || !fluidsAccepted) {
-            // 只读判定通过后写入仍被拒：只可能是判定与写入之间缓冲被外部改动。
-            // 已写入的部分会留在缓冲中不会丢失，重推会多出一份材料
-            // （机器只消耗配方所需份数，多余部分可经 GUI 的"返还全部输入"退回网络），
-            // 这里如实返回 false 并保留调试信息，便于定位异常并发。
-            if (MMCEAdditionConfig.debugPatternAssembly) {
-                MMCEAddition.LOGGER.warn("MEPatternAssembly at {} 推送半途失败：slot={}，物品完整写入={}，流体完整写入={}",
-                        getPos(), slotIndex, itemsAccepted, fluidsAccepted);
             }
             return false;
         }
@@ -628,8 +617,10 @@ public class TileMEPatternAssembly extends MEMachineComponent
         if (!patternStack.isEmpty() && patternStack.getItem() instanceof ICraftingPatternItem) {
             detail = ((ICraftingPatternItem) patternStack.getItem()).getPatternForItem(patternStack, world);
         }
+        ICraftingPatternDetails previous = details[index];
         details[index] = detail;
         slots[index].setPatternDetails(detail);
+        if (!Objects.equals(previous, detail)) routing.invalidate(index);
     }
 
     // ==================== IAEAppEngInventory ====================
@@ -674,53 +665,18 @@ public class TileMEPatternAssembly extends MEMachineComponent
     @Override
     public void onMachineEvent(MachineEvent event) {
         if (event instanceof MachineStructureUpdateEvent) {
-            // 结构更新时刷新 AE 样板，并通知网络重新扫描可合成物品。
-            refreshPatterns();
-            postPatternChangeEvent();
-            // MMCE 在结构破坏后重组时会静默丢弃进行中的配方
-            //（onStructureFormed → resetRecipe / 控制器 invalidate 均不投递
-            // RecipeFinish/RecipeFailure 事件），此处主动释放槽位锁定与 ThreadLocal，
-            // 避免残留的 currentCraftingSlot/activeSlotIndex 让后续无事件复核永远命中
-            // 错误的槽位，导致机器陷入持续性闲置。
-            clearCurrentCraftingSlot();
-            clearActiveSlot();
-            return;
-        }
-        // MMCE 2.2.2 的机器事件不投递到 Forge 事件总线，
-        // 而是由 MachineEvent.postEvent() → postEventToComponents() 直接调用结构组件的
-        // onMachineEvent，因此配方事件必须在此分发（@Mod.EventBusSubscriber 永远收不到）。
-        try {
-            if (event instanceof RecipeCheckEvent) {
-                RecipeCheckEvent check = (RecipeCheckEvent) event;
-                if (check.phase == Phase.START) {
-                    onRecipeCheckStart(check);
-                } else {
-                    onRecipeCheckEnd(check);
-                }
-            } else if (event instanceof RecipeStartEvent) {
-                hellfirepvp.modularmachinery.common.crafting.helper.RecipeCraftingContext ctx = ((RecipeStartEvent) event).getContext();
-                onRecipeStart(ctx != null ? ctx.getParentRecipe() : null);
-            } else if (event instanceof RecipeTickEvent) {
-                RecipeTickEvent tick = (RecipeTickEvent) event;
-                hellfirepvp.modularmachinery.common.crafting.helper.RecipeCraftingContext ctx = tick.getContext();
-                if (tick.phase == Phase.START) {
-                    setActiveSlotForRecipe(ctx != null ? ctx.getParentRecipe() : null);
-                } else {
-                    clearActiveSlot();
-                }
-            } else if (event instanceof RecipeFinishEvent) {
-                onRecipeFinish();
-            } else if (event instanceof RecipeFailureEvent) {
-                onRecipeFailure();
+            // 普通结构复核不改变可合成列表，避免触发整个 AE 网格的重新计算。
+            boolean changed = false;
+            for (int i = 0; i < PATTERNS; i++) {
+                if (details[i] == null && patterns.getStackInSlot(i).isEmpty()) continue;
+                ICraftingPatternDetails previous = details[i];
+                refreshPattern(i);
+                changed |= !Objects.equals(previous, details[i]);
             }
-        } catch (Throwable t) {
-            // 事件处理中途抛异常时，隔离状态会停在"窗口中间"（例如 activeSlotIndex
-            // 刚置位、后续步骤就失败），而 MMCE 不会为异常路径补投 END 事件。
-            // 残留状态会让之后的无事件复核（searchAndStartRecipe → canStartCrafting）
-            // 命中错误槽位，机器陷入持续性闲置，因此这里必须主动清空后再上抛。
-            clearActiveSlot();
-            clearCurrentCraftingSlot();
-            throw t;
+            if (changed) {
+                notifyNeighbors();
+                postPatternChangeEvent();
+            }
         }
     }
 
@@ -733,284 +689,173 @@ public class TileMEPatternAssembly extends MEMachineComponent
         }
     }
 
-    // ==================== 催化剂与 RecipeCheckEvent ====================
+    public final PatternRouting routing = new PatternRouting();
 
-    /**
-     * 由外部事件处理器调用：在 RecipeCheckEvent.START 时匹配当前配方对应的 slot。
-     */
-    public void onRecipeCheckStart(RecipeCheckEvent event) {
-        hellfirepvp.modularmachinery.common.crafting.MachineRecipe recipe = event.getContext().getParentRecipe();
-        setActiveSlotForRecipe(recipe);
-
-        int slotIndex = activeSlotIndex.get();
-        // 记录本次检查匹配的 slot（包括 -1）：
-        // 搜索任务在异步线程逐个候选检查，最后检查的候选即胜出的候选，
-        // 主线程随后的无事件复核依赖这个值定位到同一 slot。
-        lastCheckedSlot = slotIndex;
+    public RecipeIO bindRecipe(MachineRecipe recipe) {
+        return new RecipeIO(slots, () -> routing.select(slots, recipe));
     }
 
-    /**
-     * 由外部事件处理器调用：在 RecipeCheckEvent.END 时清除 active slot。
-     */
-    public void onRecipeCheckEnd(RecipeCheckEvent event) {
-        clearActiveSlot();
-    }
+    /** 只为 MMCE 选择要检查的库存，最终需求、并行度和修饰符仍由 MMCE 验证。 */
+    static final class Matcher {
+        private Matcher() {}
 
-    // 当前正在执行的配方锁定的 slot，用于在 RecipeTickEvent 期间快速定位。
-    private int currentCraftingSlot = -1;
+        static int select(PatternAssemblySlot[] slots, MachineRecipe recipe) {
+            return choose(slots, recipe, candidates(slots, recipe), 0);
+        }
 
-    // 最近一次配方检查匹配到的 slot（异步搜索线程写入；
-    // 主线程在 searchAndStartRecipe 中做无事件的复核时，据此定位到同一个 slot）。
-    //
-    // 已知局限（MMCE 侧行为，本模组无法完全闭合）：
-    // MMCE 的配方检查只在成功时投递 RecipeCheckEvent.END（checkStartResult 在
-    // result.isFailure() 时提前 return），失败路径既不投 END，也没有其它可观察的收尾事件。
-    // 因此异步搜索线程上的 activeSlotIndex 与本字段都可能停留在"最后一次失败的候选"上，
-    // 且在读取侧无法区分——两者由同一次 onRecipeCheckStart 写入同一个值，
-    // 所以本字段不能用来纠正 ThreadLocal；聚合 handler 也拿不到 RecipeCraftingContext，
-    // 无法按"当前配方身份"校验。
-    // 要彻底消除该窗口，需要在 MMCE 失败路径补投 END（或让检查事件携带配方身份）。
-    // 影响面：单次检查内部总会被下一次 onRecipeCheckStart 覆写，只有同一池化线程
-    // 在两次检查之间被读取隔离状态时才会命中陈旧槽位，属低概率窗口。
-    // onMachineEvent 已对事件处理异常做兜底清理，下述热路径的清理点也覆盖了
-    // RecipeFinish / RecipeFailure / 结构更新三条已知的"MMCE 不投 END"路径。
-    private volatile int lastCheckedSlot = -1;
-
-    /**
-     * 解析聚合 handler 当前应访问的 slot：
-     * <ol>
-     *   <li>检查/tick 事件窗口内使用 ThreadLocal（窗口由 RecipeCheckEvent、RecipeTickEvent 的 START~END 圈定）；</li>
-     *   <li>配方启动消耗（RecipeStartEvent 之后的 startCrafting）回退到 currentCraftingSlot；</li>
-     *   <li>主线程无事件的复核回退到最近一次检查匹配的 slot（lastCheckedSlot）；</li>
-     *   <li>以上都无效时返回 -1，聚合 handler 对外表现为空。</li>
-     * </ol>
-     * 注意：必须保证任意时刻只暴露单一 slot 的内容，
-     * 否则并行度计算会把分散在多个 slot 的材料合并高估，造成跨槽消耗。
-     */
-    private int resolveActiveSlot() {
-        int active = activeSlotIndex.get();
-        if (active >= 0 && active < PATTERNS) {
-            return active;
-        }
-        if (currentCraftingSlot >= 0 && currentCraftingSlot < PATTERNS) {
-            return currentCraftingSlot;
-        }
-        if (lastCheckedSlot >= 0 && lastCheckedSlot < PATTERNS) {
-            return lastCheckedSlot;
-        }
-        return -1;
-    }
-
-    /**
-     * 在配方执行 tick 期间锁定当前配方对应的 slot，
-     * 使 per-tick 的输入消耗和产物输出都能进入同一个槽位。
-     */
-    public void setActiveSlotForRecipe(@Nullable hellfirepvp.modularmachinery.common.crafting.MachineRecipe recipe) {
-        if (recipe == null) {
-            activeSlotIndex.set(-1);
-            return;
-        }
-        // 如果已经有正在执行的配方锁定的 slot，并且它仍然匹配当前配方，则优先使用它。
-        if (currentCraftingSlot >= 0 && currentCraftingSlot < PATTERNS
-                && slotMatchesRecipe(slots[currentCraftingSlot], recipe)) {
-            activeSlotIndex.set(currentCraftingSlot);
-            return;
-        }
-        int slotIndex = findSlotForRecipe(recipe);
-        activeSlotIndex.set(slotIndex);
-
-        if (MMCEAdditionConfig.debugPatternAssembly) {
-            MMCEAddition.LOGGER.debug("MEPatternAssembly at {} set active slot for recipe {} -> slotIndex={}", getPos(), recipe.getRegistryName(), slotIndex);
-        }
-    }
-
-    /**
-     * 清除检查期/执行期隔离。
-     */
-    public void clearActiveSlot() {
-        activeSlotIndex.remove();
-    }
-
-    /**
-     * 配方开始：锁定对应 slot，避免执行期间产物落到其他槽位。
-     */
-    public void onRecipeStart(@Nullable hellfirepvp.modularmachinery.common.crafting.MachineRecipe recipe) {
-        if (recipe == null) {
-            clearCurrentCraftingSlot();
-            return;
-        }
-        int slot = findSlotForRecipe(recipe);
-        setCurrentCraftingSlot(slot);
-        if (MMCEAdditionConfig.debugPatternAssembly) {
-            MMCEAddition.LOGGER.debug("MEPatternAssembly at {} recipe start {} -> lockedSlot={}", getPos(), recipe.getRegistryName(), slot);
-        }
-    }
-
-    /**
-     * 配方结束/失败：释放锁定的 slot。
-     */
-    public void onRecipeFinish() {
-        if (MMCEAdditionConfig.debugPatternAssembly) {
-            MMCEAddition.LOGGER.debug("MEPatternAssembly at {} recipe finish -> clear lockedSlot={}", getPos(), currentCraftingSlot);
-        }
-        clearCurrentCraftingSlot();
-        // 防御性清除：正常完成路径上 RecipeTickEvent.END 已清过 ThreadLocal，
-        // 但 waitForFinish 等路径不一定经过 END，remove() 幂等，重复清除无副作用。
-        clearActiveSlot();
-    }
-
-    public void onRecipeFailure() {
-        if (MMCEAdditionConfig.debugPatternAssembly) {
-            MMCEAddition.LOGGER.debug("MEPatternAssembly at {} recipe failure -> clear lockedSlot={}", getPos(), currentCraftingSlot);
-        }
-        clearCurrentCraftingSlot();
-        // 关键修复：MMCE 在 per-tick 检查失败销毁配方时（doRecipeTick → isNotWorking），
-        // 只会投递 RecipeFailureEvent，不会投递 RecipeTickEvent.END，
-        // 主线程的 activeSlotIndex 因此残留旧槽位。若不清除，机器回到闲置后，
-        // 主线程无事件的复核（searchAndStartRecipe → canStartCrafting）会永远命中
-        // 残留槽位，导致复核持续失败、机器陷入持续性闲置。
-        clearActiveSlot();
-    }
-
-    private void setCurrentCraftingSlot(int slot) {
-        clearCurrentCraftingSlot();
-        if (slot >= 0 && slot < PATTERNS) {
-            currentCraftingSlot = slot;
-            slots[slot].setActive(true);
-        }
-    }
-
-    private void clearCurrentCraftingSlot() {
-        if (currentCraftingSlot >= 0 && currentCraftingSlot < PATTERNS) {
-            slots[currentCraftingSlot].setActive(false);
-        }
-        currentCraftingSlot = -1;
-    }
-
-    private boolean slotMatchesRecipe(PatternAssemblySlot slot, hellfirepvp.modularmachinery.common.crafting.MachineRecipe recipe) {
-        return slotHasInputsForRecipe(slot, recipe) || matchesRecipeByOutputs(slot.getPatternDetails(), recipe);
-    }
-
-    private int findSlotForRecipe(hellfirepvp.modularmachinery.common.crafting.MachineRecipe recipe) {
-        // 优先根据已推入该 slot 的输入原料匹配：更可靠，能处理输出物品比较失败的情况。
-        for (int i = 0; i < PATTERNS; i++) {
-            PatternAssemblySlot slot = slots[i];
-            if (slot.hasPattern() && slotHasInputsForRecipe(slot, recipe)) {
-                return i;
-            }
-        }
-        // 其次根据配方输出匹配任意拥有对应样板的 slot。
-        for (int i = 0; i < PATTERNS; i++) {
-            PatternAssemblySlot slot = slots[i];
-            if (slot.hasPattern() && matchesRecipeByOutputs(slot.getPatternDetails(), recipe)) {
-                return i;
-            }
-        }
-        if (MMCEAdditionConfig.debugPatternAssembly) {
-            MMCEAddition.LOGGER.debug("MEPatternAssembly at {} could not find slot for recipe {}", getPos(), recipe.getRegistryName());
-        }
-        return -1;
-    }
-
-    /**
-     * 检查某个 slot 的输入缓冲是否包含当前配方所需的所有物品/流体原料。
-     */
-    private boolean slotHasInputsForRecipe(PatternAssemblySlot slot, hellfirepvp.modularmachinery.common.crafting.MachineRecipe recipe) {
-        if ((slot.getInputItemBuffer() == null || slot.getInputItemBuffer().isEmpty())
-                && (slot.getInputFluidBuffer() == null || slot.getInputFluidBuffer().isEmpty())) {
-            return false;
-        }
-        for (hellfirepvp.modularmachinery.common.crafting.helper.ComponentRequirement<?, ?> req : recipe.getCraftingRequirements()) {
-            if (req.getActionType() != IOType.INPUT) continue;
-            if (req instanceof RequirementCatalyst) {
-                // 催化剂不进入输入缓冲，单独处理。
-                continue;
-            }
-            if (req instanceof RequirementItem) {
-                RequirementItem itemReq = (RequirementItem) req;
-                if (itemReq.chance <= 0) continue;
-                if (!checkItemRequirement(slot.getInputItemBuffer(), itemReq)) {
-                    return false;
-                }
-            } else if (req instanceof RequirementIngredientArray) {
-                if (((RequirementIngredientArray) req).chance <= 0) continue;
-                for (ChancedIngredientStack ingredient : ((RequirementIngredientArray) req).getIngredients()) {
-                    if (ingredient == null || ingredient.itemStack == null || ingredient.itemStack.isEmpty()) continue;
-                    long available = slot.getInputItemBuffer().getAmount(new ItemVariant(ingredient.itemStack));
-                    if (available < ingredient.itemStack.getCount()) {
-                        return false;
-                    }
-                }
-            } else if (req instanceof RequirementFluid) {
-                RequirementFluid fluidReq = (RequirementFluid) req;
-                if (fluidReq.chance <= 0) continue;
-                FluidStack required = fluidReq.required;
-                if (required == null || required.amount <= 0) continue;
-                long available = slot.getInputFluidBuffer().getAmount(required.getFluid());
-                if (available < required.amount) {
-                    if (MMCEAdditionConfig.debugPatternAssembly) {
-                        MMCEAddition.LOGGER.debug("MEPatternAssembly at {} slot fluid check failed for {}: need {} mB of {}, have {} mB",
-                                getPos(), recipe.getRegistryName(), required.amount,
-                                required.getFluid().getName(), available);
-                    }
-                    return false;
+        static java.util.BitSet candidates(PatternAssemblySlot[] slots, MachineRecipe recipe) {
+            java.util.BitSet mask = new java.util.BitSet();
+            boolean known = false;
+            for (ComponentRequirement<?, ?> req : recipe.getCraftingRequirements()) {
+                if (req.getActionType() == IOType.OUTPUT && (req instanceof RequirementFluid
+                        || req instanceof RequirementIngredientArray || req instanceof RequirementItem
+                        && ((RequirementItem) req).required != null && !((RequirementItem) req).required.isEmpty())) {
+                    known = true;
+                    break;
                 }
             }
-        }
-        return true;
-    }
-
-    private boolean checkItemRequirement(LongItemBuffer buffer, RequirementItem itemReq) {
-        ItemStack required = itemReq.required;
-        if (required != null && !required.isEmpty()) {
-            long available = buffer.getAmount(new ItemVariant(required));
-            return available >= required.getCount();
-        }
-        if (itemReq.oreDictName != null && !itemReq.oreDictName.isEmpty()) {
-            for (ItemStack ore : net.minecraftforge.oredict.OreDictionary.getOres(itemReq.oreDictName)) {
-                if (!ore.isEmpty() && buffer.getAmount(new ItemVariant(ore)) >= ore.getCount()) {
-                    return true;
+            for (int i = 0; i < slots.length; i++) {
+                if (slots[i].hasPattern() && (!known || matchesOutputs(slots[i].getPatternDetails(), recipe))) {
+                    mask.set(i);
                 }
             }
-            return false;
+            return mask;
         }
-        return true;
-    }
 
-    private boolean matchesRecipeByOutputs(@Nullable ICraftingPatternDetails details, hellfirepvp.modularmachinery.common.crafting.MachineRecipe recipe) {
-        if (details == null || recipe == null) return false;
-        // 通过输出物品进行匹配：只比较物品种类与 NBT，忽略数量。
-        for (IAEItemStack output : details.getCondensedOutputs()) {
-            ItemStack outputStack = output.createItemStack();
-            for (hellfirepvp.modularmachinery.common.crafting.helper.ComponentRequirement<?, ?> req : recipe.getCraftingRequirements()) {
-                if (req.getActionType() != IOType.OUTPUT) continue;
-                if (req instanceof RequirementIngredientArray) {
+        static int choose(PatternAssemblySlot[] slots, MachineRecipe recipe, java.util.BitSet mask, int cursor) {
+            int best = -1, score = -1;
+            for (int n = 0; !mask.isEmpty() && n < slots.length; n++) {
+                int i = (cursor + n) % slots.length;
+                if (!mask.get(i)) continue;
+                PatternAssemblySlot slot = slots[i];
+                if (!slot.hasPattern()) continue;
+                // 外部组件可分担需求，因此预算只影响优先级，不能据此拒绝合法配方。
+                int rank = hasInputs(slot, recipe) ? 2
+                        : !slot.getInputItemBuffer().isEmpty() || !slot.getInputFluidBuffer().isEmpty() ? 1 : 0;
+                if (rank == 2) return i;
+                if (rank > score) { best = i; score = rank; }
+            }
+            return best;
+        }
+
+        static boolean hasInputs(PatternAssemblySlot slot, MachineRecipe recipe) {
+            LongItemBuffer items = slot.getInputItemBuffer();
+            LongFluidBuffer fluids = slot.getInputFluidBuffer();
+            if (items.isEmpty() && fluids.isEmpty()) return false;
+            Map<ItemVariant, Long> available = null;
+            Map<FluidVariant, Long> liquid = null;
+            boolean matched = false;
+            for (ComponentRequirement<?, ?> req : recipe.getCraftingRequirements()) {
+                if (req.getActionType() != IOType.INPUT || req instanceof RequirementCatalyst) continue;
+                // chance=0 仍要求原料存在。不能让完全不相关的有库存槽抢先匹配。
+                if (req instanceof RequirementItem) {
+                    RequirementItem item = (RequirementItem) req;
+                    if (available == null) available = items.snapshot();
+                    if (!claim(available, item.required, item.oreDictName, item.minAmount, item.chance > 0)) return false;
+                } else if (req instanceof RequirementIngredientArray) {
+                    // MMCE 的数组是可替代原料，任意一个候选够一份即可。
+                    if (available == null) available = items.snapshot();
+                    boolean found = false;
                     for (ChancedIngredientStack ingredient : ((RequirementIngredientArray) req).getIngredients()) {
-                        if (ingredient == null || ingredient.itemStack == null || ingredient.itemStack.isEmpty()) continue;
-                        if (itemStackMatchesIgnoreCount(ingredient.itemStack, outputStack)) {
-                            return true;
+                        if (ingredient != null && claim(available, ingredient.itemStack, ingredient.oreDictName,
+                                ingredient.count, ingredient.chance > 0)) {
+                            found = true;
+                            break;
                         }
                     }
-                } else if (req instanceof RequirementItem) {
-                    ItemStack required = ((RequirementItem) req).required;
-                    if (required != null && !required.isEmpty()
-                            && itemStackMatchesIgnoreCount(required, outputStack)) {
+                    if (!found) return false;
+                } else if (req instanceof RequirementFluid) {
+                    FluidStack fluid = ((RequirementFluid) req).required;
+                    if (fluid == null || fluid.amount <= 0) continue;
+                    if (liquid == null) liquid = fluids.variants();
+                    FluidVariant key = new FluidVariant(fluid);
+                    long remaining = liquid.getOrDefault(key, 0L) - fluid.amount;
+                    if (remaining < 0) return false;
+                    if (((RequirementFluid) req).chance > 0) liquid.put(key, remaining);
+                } else continue;
+                matched = true;
+            }
+            return matched;
+        }
+
+        private static boolean claim(Map<ItemVariant, Long> buffer, ItemStack stack, String ore, int amount, boolean spend) {
+            int needed = Math.max(1, amount);
+            if (stack != null && !stack.isEmpty()) {
+                ItemVariant key = new ItemVariant(stack);
+                long left = buffer.getOrDefault(key, 0L) - needed;
+                if (left < 0) return false;
+                if (spend) buffer.put(key, left);
+                return true;
+            }
+            if (ore == null || ore.isEmpty() || buffer.isEmpty()) return false;
+            long remaining = needed;
+            Map<ItemVariant, Long> changes = new HashMap<>();
+            for (Map.Entry<ItemVariant, Long> entry : buffer.entrySet()) {
+                ItemStack candidate = entry.getKey().toSingleStack();
+                for (int id : net.minecraftforge.oredict.OreDictionary.getOreIDs(candidate)) {
+                    if (!ore.equals(net.minecraftforge.oredict.OreDictionary.getOreName(id))) continue;
+                    long take = Math.min(remaining, entry.getValue());
+                    changes.put(entry.getKey(), entry.getValue() - take);
+                    remaining -= take;
+                    if (remaining == 0) {
+                        if (spend) buffer.putAll(changes);
                         return true;
                     }
+                    break;
                 }
             }
+            return false;
         }
-        return false;
-    }
 
-    private static boolean itemStackMatchesIgnoreCount(@Nullable ItemStack a, @Nullable ItemStack b) {
-        if (a == null || b == null || a.isEmpty() || b.isEmpty()) return false;
-        return ItemStack.areItemsEqual(a, b) && ItemStack.areItemStackTagsEqual(a, b);
+        private static boolean matchesOutputs(@Nullable ICraftingPatternDetails details, MachineRecipe recipe) {
+            if (details == null) return false;
+            // 样板声明的每种产物都必须能由此配方产生，避免仅共享副产物时串单。
+            boolean any = false;
+            for (IAEItemStack output : details.getCondensedOutputs()) {
+                if (output == null) continue;
+                if (!produces(recipe, output.createItemStack())) return false;
+                any = true;
+            }
+            return any;
+        }
+
+        private static boolean produces(MachineRecipe recipe, ItemStack outputStack) {
+                for (ComponentRequirement<?, ?> req : recipe.getCraftingRequirements()) {
+                    if (req.getActionType() != IOType.OUTPUT) continue;
+                    if (req instanceof RequirementIngredientArray) {
+                        for (ChancedIngredientStack ingredient : ((RequirementIngredientArray) req).getIngredients()) {
+                            if (ingredient != null && sameItem(ingredient.itemStack, outputStack)) return true;
+                        }
+                    } else if (req instanceof RequirementItem) {
+                        if (sameItem(((RequirementItem) req).required, outputStack)) return true;
+                    } else if (req instanceof RequirementFluid) {
+                        FluidStack fluid = decodeFluidInput(outputStack);
+                        if (fluid != null && fluid.isFluidEqual(((RequirementFluid) req).required)) return true;
+                    }
+                }
+            return false;
+        }
+
+        private static boolean sameItem(@Nullable ItemStack a, @Nullable ItemStack b) {
+            return a != null && b != null && !a.isEmpty() && !b.isEmpty()
+                    && ItemStack.areItemsEqual(a, b) && ItemStack.areItemStackTagsEqual(a, b);
+        }
     }
 
     // ==================== 输出缓冲管理 ====================
 
+    private final java.util.BitSet pendingOutputs = new java.util.BitSet(PATTERNS);
+
+    @Override
+    public void gridChanged() {
+        super.gridChanged();
+        if (pendingOutputs != null && hasAnyOutput() && world != null && !world.isRemote) {
+            MEAsyncOutputManager.INSTANCE.markDirty(this);
+        }
+    }
+
     public void markOutputDirty(PatternAssemblySlot slot) {
+        synchronized (pendingOutputs) { pendingOutputs.set(slot.getIndex()); }
         if (!world.isRemote) {
             MEAsyncOutputManager.INSTANCE.markDirty(this);
         }
@@ -1025,12 +870,29 @@ public class TileMEPatternAssembly extends MEMachineComponent
     }
 
     public boolean hasAnyOutput() {
+        synchronized (pendingOutputs) { return !pendingOutputs.isEmpty(); }
+    }
+
+    public java.util.BitSet takePendingOutputs() {
+        synchronized (pendingOutputs) {
+            java.util.BitSet batch = (java.util.BitSet) pendingOutputs.clone();
+            pendingOutputs.clear();
+            return batch;
+        }
+    }
+
+    public void retryOutputs(java.util.BitSet mask) {
+        synchronized (pendingOutputs) { pendingOutputs.or(mask); }
+    }
+
+    private void rebuildPendingOutputs() {
+        java.util.BitSet mask = new java.util.BitSet();
         for (PatternAssemblySlot slot : slots) {
             if (!slot.getOutputItemBuffer().isEmpty() || !slot.getOutputFluidBuffer().isEmpty()) {
-                return true;
+                mask.set(slot.getIndex());
             }
         }
-        return false;
+        retryOutputs(mask);
     }
 
     /**
@@ -1084,10 +946,10 @@ public class TileMEPatternAssembly extends MEMachineComponent
         long itemsReturned = 0;
         long fluidsReturned = 0;
         for (PatternAssemblySlot slot : slots) {
-            itemsReturned += injectInputItems(slot.getInputItemBuffer(), itemMonitor, energy);
-            fluidsReturned += injectInputFluids(slot.getInputFluidBuffer(), fluidMonitor, energy);
-            // 直写缓冲后重建槽位→变体映射，否则 MMCE 仍会看到已被取走的材料
-            slot.getInputItemHandler().syncWithBuffer();
+            if (!slot.getInputItemBuffer().isEmpty())
+                itemsReturned = addReturned(itemsReturned, injectInputItems(slot.getInputItemHandler(), slot.getInputItemBuffer(), itemMonitor, energy));
+            if (!slot.getInputFluidBuffer().isEmpty())
+                fluidsReturned = addReturned(fluidsReturned, injectInputFluids(slot.getInputFluidBuffer(), fluidMonitor, energy));
         }
         if (itemsReturned > 0 || fluidsReturned > 0) {
             markDirty();
@@ -1099,7 +961,8 @@ public class TileMEPatternAssembly extends MEMachineComponent
      * 把物品缓冲注入网络，返回实际注入数量；网络拒收的部分保留在缓冲中。
      * 注入逻辑与 {@link MEAsyncOutputManager} 的输出注入一致。
      */
-    private long injectInputItems(LongItemBuffer buffer, IMEMonitor<IAEItemStack> monitor, IEnergySource energy) {
+    private long injectInputItems(LongInputItemHandler handler, LongItemBuffer buffer, IMEMonitor<IAEItemStack> monitor, IEnergySource energy) {
+        if (monitor == null) return 0;
         long total = 0;
         for (Map.Entry<ItemVariant, Long> entry : buffer.snapshot().entrySet()) {
             ItemVariant variant = entry.getKey();
@@ -1111,13 +974,11 @@ public class TileMEPatternAssembly extends MEMachineComponent
             if (toInsert == null) {
                 continue;
             }
-            toInsert.setStackSize(amount);
-            IAEItemStack leftover = Platform.poweredInsert(energy, monitor, toInsert, source);
-            long inserted = amount - (leftover == null ? 0 : leftover.getStackSize());
-            if (inserted > 0) {
-                buffer.extract(variant, inserted);
-                total += inserted;
-            }
+            total = addReturned(total, handler.transfer(variant, amount, offered -> {
+                toInsert.setStackSize(offered);
+                IAEItemStack leftover = Platform.poweredInsert(energy, monitor, toInsert, source);
+                return offered - (leftover == null ? 0 : leftover.getStackSize());
+            }));
         }
         return total;
     }
@@ -1126,23 +987,22 @@ public class TileMEPatternAssembly extends MEMachineComponent
      * 把流体缓冲注入网络，返回实际注入 mB 数；网络拒收的部分保留在缓冲中。
      */
     private long injectInputFluids(LongFluidBuffer buffer, IMEMonitor<IAEFluidStack> monitor, IEnergySource energy) {
+        if (monitor == null) return 0;
         long total = 0;
-        for (Map.Entry<net.minecraftforge.fluids.Fluid, Long> entry : buffer.snapshot().entrySet()) {
+        for (Map.Entry<FluidVariant, Long> entry : buffer.variants().entrySet()) {
             long amount = entry.getValue();
             if (amount <= 0) {
                 continue;
             }
-            IAEFluidStack toInsert = AEFluidStack.fromFluidStack(new FluidStack(entry.getKey(), 1));
+            IAEFluidStack toInsert = AEFluidStack.fromFluidStack(entry.getKey().stack(1));
             if (toInsert == null) {
                 continue;
             }
-            toInsert.setStackSize(amount);
-            IAEFluidStack leftover = Platform.poweredInsert(energy, monitor, toInsert, source);
-            long inserted = amount - (leftover == null ? 0 : leftover.getStackSize());
-            if (inserted > 0) {
-                buffer.extract(entry.getKey(), inserted);
-                total += inserted;
-            }
+            total = addReturned(total, buffer.transfer(entry.getKey(), amount, offered -> {
+                toInsert.setStackSize(offered);
+                IAEFluidStack leftover = Platform.poweredInsert(energy, monitor, toInsert, source);
+                return offered - (leftover == null ? 0 : leftover.getStackSize());
+            }));
         }
         return total;
     }
@@ -1175,7 +1035,8 @@ public class TileMEPatternAssembly extends MEMachineComponent
     public long getTotalBufferedInputItems() {
         long total = 0;
         for (PatternAssemblySlot slot : slots) {
-            total += slot.getInputItemBuffer().getTotalAmount();
+            total = addReturned(total, slot.getInputItemBuffer().getTotalAmount());
+            if (total < 0) return Long.MAX_VALUE;
         }
         return total;
     }
@@ -1186,7 +1047,8 @@ public class TileMEPatternAssembly extends MEMachineComponent
     public long getTotalBufferedInputFluids() {
         long total = 0;
         for (PatternAssemblySlot slot : slots) {
-            total += slot.getInputFluidBuffer().getTotalAmount();
+            total = addReturned(total, slot.getInputFluidBuffer().getTotalAmount());
+            if (total < 0) return Long.MAX_VALUE;
         }
         return total;
     }
@@ -1197,7 +1059,8 @@ public class TileMEPatternAssembly extends MEMachineComponent
     public long getTotalBufferedOutputItems() {
         long total = 0;
         for (PatternAssemblySlot slot : slots) {
-            total += slot.getOutputItemBuffer().getTotalAmount();
+            total = addReturned(total, slot.getOutputItemBuffer().getTotalAmount());
+            if (total < 0) return Long.MAX_VALUE;
         }
         return total;
     }
@@ -1208,7 +1071,8 @@ public class TileMEPatternAssembly extends MEMachineComponent
     public long getTotalBufferedOutputFluids() {
         long total = 0;
         for (PatternAssemblySlot slot : slots) {
-            total += slot.getOutputFluidBuffer().getTotalAmount();
+            total = addReturned(total, slot.getOutputFluidBuffer().getTotalAmount());
+            if (total < 0) return Long.MAX_VALUE;
         }
         return total;
     }
@@ -1225,6 +1089,7 @@ public class TileMEPatternAssembly extends MEMachineComponent
                 MEAsyncOutputManager.INSTANCE.register(this);
                 registered = true;
             }
+            rebuildPendingOutputs();
             if (hasAnyOutput()) {
                 MEAsyncOutputManager.INSTANCE.markDirty(this);
             }
@@ -1253,7 +1118,7 @@ public class TileMEPatternAssembly extends MEMachineComponent
      * 创建能源输出 ProcessingComponent（配方产 RF 时回注 AE 网络）.
      */
     public ProcessingComponent<?> createEnergyOutputProcessingComponent() {
-        return wrapComponent(new PatternAssemblyEnergyOutputHatch(this));
+        return energyOutputComponent;
     }
 
     /**
@@ -1298,13 +1163,28 @@ public class TileMEPatternAssembly extends MEMachineComponent
     public void readCustomNBT(NBTTagCompound compound) {
         super.readCustomNBT(compound);
         if (compound.hasKey("Patterns")) {
-            patterns.readFromNBT(compound.getCompoundTag("Patterns"));
+            // AE 反序列化会按存档 Size 缩容，旧版 36 槽必须先扩展。
+            NBTTagCompound inventory = compound.getCompoundTag("Patterns").copy();
+            inventory.setInteger("Size", PATTERNS);
+            patterns.readFromNBT(inventory);
         }
         if (compound.hasKey("Slots")) {
             NBTTagList slotList = compound.getTagList("Slots", Constants.NBT.TAG_COMPOUND);
-            for (int i = 0; i < slotList.tagCount() && i < PATTERNS; i++) {
-                slots[i].readFromNBT(slotList.getCompoundTagAt(i));
+            // 稀疏存档省略空槽，同一方块再次读入时也要清掉旧内容。
+            synchronized (pendingOutputs) { pendingOutputs.clear(); }
+            for (PatternAssemblySlot slot : slots) {
+                if (!slot.getInputItemBuffer().isEmpty()) slot.getInputItemHandler().clear();
+                if (!slot.getInputFluidBuffer().isEmpty()) slot.getInputFluidBuffer().clear();
+                if (!slot.getOutputItemBuffer().isEmpty()) slot.getOutputItemBuffer().clear();
+                if (!slot.getOutputFluidBuffer().isEmpty()) slot.getOutputFluidBuffer().clear();
+                java.util.Arrays.fill(slot.getCatalysts(), ItemStack.EMPTY);
             }
+            for (int i = 0; i < slotList.tagCount() && i < PATTERNS; i++) {
+                NBTTagCompound data = slotList.getCompoundTagAt(i);
+                int index = data.hasKey("PatternIndex") ? data.getInteger("PatternIndex") : i;
+                if (index >= 0 && index < PATTERNS) slots[index].readFromNBT(data);
+            }
+            rebuildPendingOutputs();
         }
         if (compound.hasKey("CustomName")) {
             customName = compound.getString("CustomName");
@@ -1319,6 +1199,10 @@ public class TileMEPatternAssembly extends MEMachineComponent
         NBTTagList slotList = new NBTTagList();
         for (PatternAssemblySlot slot : slots) {
             NBTTagCompound tag = new NBTTagCompound();
+            if (!slot.hasAnyCatalyst() && slot.getInputItemBuffer().isEmpty()
+                    && slot.getInputFluidBuffer().isEmpty() && slot.getOutputItemBuffer().isEmpty()
+                    && slot.getOutputFluidBuffer().isEmpty()) continue;
+            tag.setInteger("PatternIndex", slot.getIndex());
             slot.writeToNBT(tag);
             slotList.appendTag(tag);
         }
@@ -1356,32 +1240,87 @@ public class TileMEPatternAssembly extends MEMachineComponent
         return super.getCapability(capability, facing);
     }
 
-    // ==================== 聚合输入 Handler（检查期隔离） ====================
-
     /**
-     * 聚合所有 slot 输入的物品 handler。
-     * 在没有 activeSlotIndex 时合并所有 slot；有 activeSlotIndex 时只访问对应 slot。
+     * 配方上下文独占一组处理器。按需匹配一次，跨工作线程、组件分组和结构刷新保留结果，
+     * 即使启动时耗尽了原料，后续 tick 和完成时也不能改写别的槽。-1 同样是有效的匹配结果。
      */
-    private class AggregatedInputItemHandler extends IItemHandlerImpl {
+    public static final class RecipeIO {
+        private static final int UNRESOLVED = -2;
+        private final IntSupplier findSlot;
+        private volatile int active = UNRESOLVED;
+        final AggregatedInputItemHandler itemsIn;
+        final IFluidHandler fluidsIn;
+        final IItemHandlerModifiable itemsOut;
+        final IFluidHandler fluidsOut;
 
-        AggregatedInputItemHandler() {
-            // 基类需要数组初始化，但实际数据来自 slot handler。
-            // 数组尺寸与 getSlots() 保持一致，避免 MMCE 内部直接遍历基类数组时越界。
-            this.allowAnySlots = false;
-            this.accessibleSides = new EnumFacing[0];
-            this.slotLimits = new int[200];
-            this.inventory = new SlotStackHolder[200];
-            this.inSlots = new int[200];
-            this.outSlots = new int[200];
-            for (int i = 0; i < 200; i++) {
-                this.slotLimits[i] = Integer.MAX_VALUE;
-                this.inventory[i] = new SlotStackHolder(i);
-                this.inventory[i].itemStack.set(ItemStack.EMPTY);
-                this.inSlots[i] = i;
-                this.outSlots[i] = i;
-            }
-            this.miscSlots = new int[0];
+        RecipeIO(PatternAssemblySlot[] slots, IntSupplier findSlot) {
+            this.findSlot = findSlot;
+            itemsIn = new AggregatedInputItemHandler(slots, this);
+            fluidsIn = new AggregatedInputFluidHandler(slots, this);
+            itemsOut = new AggregatedOutputItemHandler(slots, this);
+            fluidsOut = new AggregatedOutputFluidHandler(slots, this);
         }
+
+        int selected() {
+            int current = active;
+            if (current != UNRESOLVED) return current;
+            synchronized (this) {
+                if (active == UNRESOLVED) active = findSlot.getAsInt();
+                return active;
+            }
+        }
+
+        public synchronized void reset() { active = UNRESOLVED; }
+
+        public int resolvedSlot() { return active; }
+
+        public synchronized boolean bind(int index) {
+            if (index < 0 || index >= PATTERNS || active != UNRESOLVED && active != index) return false;
+            active = index;
+            return true;
+        }
+
+        /** 保留控制器原始标记的顺序和选择标签，绝不改动控制器共享组件。 */
+        public void expand(TileMEPatternAssembly tile, int index, List<ProcessingComponent<?>> group) {
+            ComponentSelectorTag tag = group.get(index).getTag();
+            group.set(index, new ProcessingComponent<>(tile.itemInputComponent.getComponent(), itemsIn, tag));
+            group.add(new ProcessingComponent<>(tile.itemOutputComponent.getComponent(), itemsOut, tag));
+            group.add(new ProcessingComponent<>(tile.fluidInputComponent.getComponent(), fluidsIn, tag));
+            group.add(new ProcessingComponent<>(tile.fluidOutputComponent.getComponent(), fluidsOut, tag));
+        }
+
+        /** MMCE 会复用同类需求的检查副本。只为催化剂需求追加只读槽，不改变普通原料预算。 */
+        public static List<ProcessingComponent<?>> catalystView(List<ProcessingComponent<?>> original,
+                                                                 List<ProcessingComponent<?>> copies) {
+            if (original.size() != copies.size()) return copies;
+            List<ProcessingComponent<?>> result = null;
+            for (int i = 0; i < original.size(); i++) {
+                Object input = original.get(i).getProvidedComponent();
+                ProcessingComponent<?> copied = copies.get(i);
+                if (!(input instanceof AggregatedInputItemHandler)
+                        || !(copied.getProvidedComponent() instanceof LongInputItemHandler)) continue;
+                AggregatedInputItemHandler handler = (AggregatedInputItemHandler) input;
+                int index = handler.resolveActiveSlot();
+                if (index < 0 || !handler.slots[index].hasAnyCatalyst()) continue;
+                LongInputItemHandler view = ((LongInputItemHandler) copied.getProvidedComponent()).copy();
+                view.setCatalystView(handler.slots[index].copyCatalysts());
+                if (result == null) result = new ArrayList<>(copies);
+                result.set(i, new ProcessingComponent<>((MachineComponent.ItemBus) copied.getComponent(), view, copied.getTag()));
+            }
+            return result == null ? copies : result;
+        }
+    }
+
+    static final class AggregatedInputItemHandler extends IItemHandlerImpl {
+        private final PatternAssemblySlot[] slots;
+        private final RecipeIO recipe;
+
+        AggregatedInputItemHandler(PatternAssemblySlot[] slots, @Nullable RecipeIO recipe) {
+            this.slots = slots;
+            this.recipe = recipe;
+        }
+
+        private int resolveActiveSlot() { return recipe == null ? -1 : recipe.selected(); }
 
         @Override
         public int getSlots() {
@@ -1392,34 +1331,9 @@ public class TileMEPatternAssembly extends MEMachineComponent
         public IItemHandlerImpl copy() {
             int active = resolveActiveSlot();
             if (active >= 0 && active < PATTERNS) {
-                LongItemBuffer copyBuffer = new LongItemBuffer();
-                copyBuffer.readFromNBT(bufferToNbt(slots[active].getInputItemBuffer()));
-                LongInputItemHandler copy = new LongInputItemHandler(copyBuffer);
-                copy.syncWithBuffer();
-                // 把该槽的催化剂作为只读展示槽附加到检查副本上：
-                // RequirementCatalyst 在配方检查/并行度计算中据此确认催化剂存在并注入 modifier，
-                // 真实 handler 不暴露催化剂，chance=0 也保证其永不被消耗。
-                ItemStack[] catalysts = slots[active].getCatalysts();
-                if (catalysts != null && catalysts.length > 0) {
-                    List<ItemStack> view = new ArrayList<>(catalysts.length);
-                    for (ItemStack catalyst : catalysts) {
-                        if (!catalyst.isEmpty()) {
-                            // 只展示 1 个：催化剂是"存在性"需求，展示实际数量会污染
-                            // 同物品输入需求的副本计数（检查副本与真实消耗必须一致）
-                            ItemStack single = catalyst.copy();
-                            single.setCount(1);
-                            view.add(single);
-                        }
-                    }
-                    if (!view.isEmpty()) {
-                        copy.setCatalystView(view.toArray(new ItemStack[0]));
-                    }
-                }
-                return copy;
+                return slots[active].getInputItemHandler().copy();
             }
-            LongInputItemHandler empty = new LongInputItemHandler(new LongItemBuffer());
-            empty.syncWithBuffer();
-            return empty;
+            return new LongInputItemHandler(new LongItemBuffer());
         }
 
         @Override
@@ -1451,6 +1365,7 @@ public class TileMEPatternAssembly extends MEMachineComponent
                 return slots[active].getInputItemHandler().insertItem(slot, stack, simulate);
             }
             // 无 active slot 时，尝试写入第一个有空间的 slot（用于非配方上下文）
+            if (recipe != null) return stack;
             for (PatternAssemblySlot patternSlot : slots) {
                 ItemStack remainder = patternSlot.getInputItemHandler().insertItem(slot, stack, simulate);
                 if (remainder.isEmpty()) {
@@ -1485,20 +1400,24 @@ public class TileMEPatternAssembly extends MEMachineComponent
                     LongItemBuffer buf = slots[active].getInputItemBuffer();
                     MMCEAddition.LOGGER.debug(
                             "MEPatternAssembly at {} input write: slot={}, stack={}, bufferNow={}",
-                            getPos(), active, stack, buf.snapshot());
+                            slots[active].getOwner().getPos(), active, stack, buf.snapshot());
                 }
                 slots[active].getInputItemHandler().setStackInSlot(slot, stack);
             }
         }
 
-        private net.minecraft.nbt.NBTTagCompound bufferToNbt(LongItemBuffer buffer) {
-            net.minecraft.nbt.NBTTagCompound tag = new net.minecraft.nbt.NBTTagCompound();
-            buffer.writeToNBT(tag);
-            return tag;
-        }
     }
 
-    private class AggregatedInputFluidHandler implements IFluidHandler {
+    private static final class AggregatedInputFluidHandler implements IFluidHandler {
+        private final PatternAssemblySlot[] slots;
+        private final RecipeIO recipe;
+
+        AggregatedInputFluidHandler(PatternAssemblySlot[] slots, @Nullable RecipeIO recipe) {
+            this.slots = slots;
+            this.recipe = recipe;
+        }
+
+        private int resolveActiveSlot() { return recipe == null ? -1 : recipe.selected(); }
 
         @Override
         public net.minecraftforge.fluids.capability.IFluidTankProperties[] getTankProperties() {
@@ -1515,6 +1434,7 @@ public class TileMEPatternAssembly extends MEMachineComponent
             if (active >= 0 && active < PATTERNS) {
                 return slots[active].getInputFluidHandler().fill(resource, doFill);
             }
+            if (recipe != null) return 0;
             for (PatternAssemblySlot patternSlot : slots) {
                 int filled = patternSlot.getInputFluidHandler().fill(resource, doFill);
                 if (filled > 0) return filled;
@@ -1547,24 +1467,16 @@ public class TileMEPatternAssembly extends MEMachineComponent
      * 聚合所有 slot 输出的物品 handler。
      * 在检查期会把产物写入当前 active slot 的输出缓冲。
      */
-    private class AggregatedOutputItemHandler extends IItemHandlerImpl {
+    private static final class AggregatedOutputItemHandler extends IItemHandlerImpl {
+        private final PatternAssemblySlot[] slots;
+        private final RecipeIO recipe;
 
-        AggregatedOutputItemHandler() {
-            this.allowAnySlots = false;
-            this.accessibleSides = new EnumFacing[0];
-            this.slotLimits = new int[200];
-            this.inventory = new SlotStackHolder[200];
-            this.inSlots = new int[200];
-            this.outSlots = new int[200];
-            for (int i = 0; i < 200; i++) {
-                this.slotLimits[i] = Integer.MAX_VALUE;
-                this.inventory[i] = new SlotStackHolder(i);
-                this.inventory[i].itemStack.set(ItemStack.EMPTY);
-                this.inSlots[i] = i;
-                this.outSlots[i] = i;
-            }
-            this.miscSlots = new int[0];
+        AggregatedOutputItemHandler(PatternAssemblySlot[] slots, @Nullable RecipeIO recipe) {
+            this.slots = slots;
+            this.recipe = recipe;
         }
+
+        private int resolveActiveSlot() { return recipe == null ? -1 : recipe.selected(); }
 
         @Override
         public int getSlots() {
@@ -1575,9 +1487,7 @@ public class TileMEPatternAssembly extends MEMachineComponent
         public IItemHandlerImpl copy() {
             int active = resolveActiveSlot();
             if (active >= 0 && active < PATTERNS) {
-                LongItemBuffer copyBuffer = new LongItemBuffer();
-                copyBuffer.readFromNBT(bufferToNbt(slots[active].getOutputItemBuffer()));
-                return new LongBufferItemHandler(copyBuffer);
+                return slots[active].getOutputItemHandler().copy();
             }
             return new LongBufferItemHandler(new LongItemBuffer());
         }
@@ -1644,7 +1554,7 @@ public class TileMEPatternAssembly extends MEMachineComponent
                     LongItemBuffer buf = slots[active].getOutputItemBuffer();
                     MMCEAddition.LOGGER.debug(
                             "MEPatternAssembly at {} output write: slot={}, stack={} x{}, bufferNow={}",
-                            getPos(), active, stack.getDisplayName(), stack.getCount(), buf.snapshot());
+                            slots[active].getOwner().getPos(), active, stack.getDisplayName(), stack.getCount(), buf.snapshot());
                 }
                 slots[active].getOutputItemHandler().setStackInSlot(slot, stack);
                 return;
@@ -1654,23 +1564,27 @@ public class TileMEPatternAssembly extends MEMachineComponent
             if (!stack.isEmpty()) {
                 if (MMCEAdditionConfig.debugPatternAssembly) {
                     MMCEAddition.LOGGER.debug("MEPatternAssembly at {} output setStackInSlot with no active slot, fallback to slot 0: {} x{}",
-                            getPos(), stack.getDisplayName(), stack.getCount());
+                            slots[0].getOwner().getPos(), stack.getDisplayName(), stack.getCount());
                 }
                 slots[0].getOutputItemHandler().setStackInSlot(slot, stack);
             }
         }
 
-        private net.minecraft.nbt.NBTTagCompound bufferToNbt(LongItemBuffer buffer) {
-            net.minecraft.nbt.NBTTagCompound tag = new net.minecraft.nbt.NBTTagCompound();
-            buffer.writeToNBT(tag);
-            return tag;
-        }
     }
 
     /**
      * 聚合所有 slot 输出的流体 handler。
      */
-    private class AggregatedOutputFluidHandler implements IFluidHandler {
+    private static final class AggregatedOutputFluidHandler implements IFluidHandler {
+        private final PatternAssemblySlot[] slots;
+        private final RecipeIO recipe;
+
+        AggregatedOutputFluidHandler(PatternAssemblySlot[] slots, @Nullable RecipeIO recipe) {
+            this.slots = slots;
+            this.recipe = recipe;
+        }
+
+        private int resolveActiveSlot() { return recipe == null ? -1 : recipe.selected(); }
 
         @Override
         public net.minecraftforge.fluids.capability.IFluidTankProperties[] getTankProperties() {
@@ -1705,5 +1619,9 @@ public class TileMEPatternAssembly extends MEMachineComponent
         public FluidStack drain(int maxDrain, boolean doDrain) {
             return null;
         }
+    }
+
+    private static long addReturned(long a, long b) {
+        return a > Long.MAX_VALUE - b ? Long.MAX_VALUE : a + b;
     }
 }

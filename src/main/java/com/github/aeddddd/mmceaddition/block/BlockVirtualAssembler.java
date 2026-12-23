@@ -4,7 +4,6 @@ import com.github.aeddddd.mmceaddition.MMCEAddition;
 import com.github.aeddddd.mmceaddition.MMCEAdditionCreativeTab;
 import com.github.aeddddd.mmceaddition.gui.GuiHandler;
 import com.github.aeddddd.mmceaddition.virtual.TileVirtualAssembler;
-import hellfirepvp.modularmachinery.common.block.BlockMachineComponent;
 import net.minecraft.block.material.Material;
 import net.minecraft.block.state.IBlockState;
 import net.minecraft.entity.player.EntityPlayer;
@@ -27,7 +26,7 @@ import javax.annotation.Nullable;
  * 折算为材料清单，消耗内部缓存材料产出机器数据。
  * 破坏时缓存内容随方块 NBT 保存（与 ME 样板总成一致）。
  */
-public class BlockVirtualAssembler extends BlockMachineComponent {
+public class BlockVirtualAssembler extends BlockStoredComponent {
 
     public BlockVirtualAssembler() {
         super(Material.IRON);
@@ -81,7 +80,8 @@ public class BlockVirtualAssembler extends BlockMachineComponent {
     }
 
     @Override
-    public void dropBlockAsItemWithChance(World world, BlockPos pos, IBlockState state, float chance, int fortune) {
+    public void getDrops(net.minecraft.util.NonNullList<ItemStack> drops, net.minecraft.world.IBlockAccess world,
+                         BlockPos pos, IBlockState state, int fortune) {
         // 破坏时保存全部缓存/输出到掉落物 NBT
         TileEntity tile = world.getTileEntity(pos);
         if (tile instanceof TileVirtualAssembler) {
@@ -96,9 +96,9 @@ public class BlockVirtualAssembler extends BlockMachineComponent {
             if (!tileTag.isEmpty()) {
                 drop.setTagCompound(tileTag);
             }
-            spawnAsEntity(world, pos, drop);
+            drops.add(drop);
         } else {
-            super.dropBlockAsItemWithChance(world, pos, state, chance, fortune);
+            drops.add(new ItemStack(this));
         }
     }
 

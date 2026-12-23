@@ -1,7 +1,6 @@
 package com.github.aeddddd.mmceaddition.util;
 
 import net.minecraftforge.fluids.FluidStack;
-import net.minecraftforge.fluids.capability.FluidTankProperties;
 import net.minecraftforge.fluids.capability.IFluidHandler;
 import net.minecraftforge.fluids.capability.IFluidTankProperties;
 
@@ -15,11 +14,6 @@ import javax.annotation.Nullable;
  * （含只读判定 {@link #wouldAcceptAll}），因此判定与写入遵循与 {@code fill} 相同的同步约定。
  */
 public class LongInputFluidHandler implements IFluidHandler {
-
-    /**
-     * 暴露给 MMCE 的可视流体槽位数。
-     */
-    private static final int VISIBLE_TANKS = 9;
 
     private final LongFluidBuffer buffer;
 
@@ -36,23 +30,7 @@ public class LongInputFluidHandler implements IFluidHandler {
      */
     @Override
     public IFluidTankProperties[] getTankProperties() {
-        java.util.Map<net.minecraftforge.fluids.Fluid, Long> snapshot = buffer.snapshot();
-        IFluidTankProperties[] props = new IFluidTankProperties[VISIBLE_TANKS];
-        int i = 0;
-        for (java.util.Map.Entry<net.minecraftforge.fluids.Fluid, Long> entry : snapshot.entrySet()) {
-            if (entry.getValue() <= 0) {
-                continue;
-            }
-            FluidStack content = new FluidStack(entry.getKey(), (int) Math.min(entry.getValue(), Integer.MAX_VALUE));
-            props[i++] = new FluidTankProperties(content, Integer.MAX_VALUE, true, true);
-            if (i >= VISIBLE_TANKS) {
-                break;
-            }
-        }
-        while (i < VISIBLE_TANKS) {
-            props[i++] = new FluidTankProperties(null, Integer.MAX_VALUE, true, true);
-        }
-        return props;
+        return buffer.tankProperties(true);
     }
 
     @Override
@@ -79,17 +57,17 @@ public class LongInputFluidHandler implements IFluidHandler {
         if (resource == null || resource.amount <= 0) {
             return null;
         }
-        long current = buffer.getAmount(resource.getFluid());
+        FluidVariant key = new FluidVariant(resource);
+        long current = buffer.getAmount(key);
         long toDrain = Math.min(resource.amount, current);
         if (toDrain <= 0) {
             return null;
         }
         if (doDrain) {
-            buffer.extract(resource.getFluid(), toDrain);
+            toDrain = buffer.extract(key, toDrain);
+            if (toDrain == 0) return null;
         }
-        FluidStack drained = resource.copy();
-        drained.amount = (int) toDrain;
-        return drained;
+        return key.stack((int) toDrain);
     }
 
     @Nullable

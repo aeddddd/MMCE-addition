@@ -1,6 +1,8 @@
 package com.github.aeddddd.mmceaddition.mixin;
 
 import com.github.aeddddd.mmceaddition.util.FailureDetails;
+import com.github.aeddddd.mmceaddition.search.IndexedSearch;
+import hellfirepvp.modularmachinery.common.machine.RecipeThread;
 import hellfirepvp.modularmachinery.common.crafting.MachineRecipe;
 import hellfirepvp.modularmachinery.common.crafting.helper.RecipeCraftingContext;
 import hellfirepvp.modularmachinery.common.machine.DynamicMachine;
@@ -29,9 +31,29 @@ public abstract class RecipeSearchTaskMixin {
     @Shadow(remap = false)
     protected TileMultiblockMachineController controller;
 
+    @Shadow protected Iterable<MachineRecipe> recipeList;
+    @Shadow protected int maxParallelism;
+    @Shadow private RecipeThread thread;
+
+    @Inject(method = "computeTask()Lhellfirepvp/modularmachinery/common/crafting/helper/RecipeCraftingContext;",
+            at = @At("HEAD"), cancellable = true)
+    private void mmceaddition$searchIndex(CallbackInfoReturnable<RecipeCraftingContext> cir) {
+        RecipeCraftingContext found = IndexedSearch.tryStart(controller, thread, recipeList, maxParallelism, null);
+        if (found != null) {
+            FailureDetails.clear(controller);
+            cir.setReturnValue(found);
+        }
+    }
+
+    @Inject(method = "computeTask()Lhellfirepvp/modularmachinery/common/crafting/helper/RecipeCraftingContext;",
+            at = @At(value = "RETURN", ordinal = 0), remap = false)
+    private void mmceaddition$clearMissingMachine(CallbackInfoReturnable<RecipeCraftingContext> cir) {
+        FailureDetails.clear(controller);
+    }
+
     @Inject(
             method = "computeTask()Lhellfirepvp/modularmachinery/common/crafting/helper/RecipeCraftingContext;",
-            at = @At("RETURN"),
+            at = {@At(value = "RETURN", ordinal = 1), @At(value = "RETURN", ordinal = 2), @At("TAIL")},
             locals = LocalCapture.CAPTURE_FAILSOFT,
             require = 0,
             remap = false)

@@ -3,6 +3,8 @@ package com.github.aeddddd.mmceaddition.mixin;
 import com.github.aeddddd.mmceaddition.config.MMCEAdditionConfig;
 import com.github.aeddddd.mmceaddition.virtual.ItemMachineData;
 import com.github.aeddddd.mmceaddition.virtual.TileVirtualParallelHatch;
+import com.github.aeddddd.mmceaddition.virtual.MachineMaterialAnalyzer;
+import com.github.aeddddd.mmceaddition.virtual.VirtualParallelManager;
 import hellfirepvp.modularmachinery.common.crafting.ActiveMachineRecipe;
 import hellfirepvp.modularmachinery.common.crafting.helper.ProcessingComponent;
 import hellfirepvp.modularmachinery.common.crafting.helper.RecipeCraftingContext;
@@ -13,7 +15,6 @@ import hellfirepvp.modularmachinery.common.modifier.RecipeModifier;
 import hellfirepvp.modularmachinery.common.modifier.SingleBlockModifierReplacement;
 import hellfirepvp.modularmachinery.common.tiles.base.TileMultiblockMachineController;
 import net.minecraft.item.ItemStack;
-import net.minecraft.tileentity.TileEntity;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
@@ -39,8 +40,9 @@ import java.util.WeakHashMap;
 @Mixin(value = DynamicMachine.class, remap = false)
 public abstract class DynamicMachineMixin {
 
-    /** 机器对象身份 → modifier 名到 modifier 列表的索引（/mm reload 后机器对象重建，缓存自然失效）。 */
+    /** 同名机器可原地重载，使用注册代数使索引失效。 */
     private static final Map<DynamicMachine, Map<String, List<RecipeModifier>>> MODIFIER_INDEX = new WeakHashMap<>();
+    private static long mmceaddition$indexGeneration;
 
     @Inject(method = "createContext", at = @At("RETURN"), remap = false)
     private void mmceaddition$injectRecordedUpgrades(ActiveMachineRecipe recipe, TileMultiblockMachineController controller,
@@ -50,55 +52,31 @@ public abstract class DynamicMachineMixin {
         }
         DynamicMachine machine = (DynamicMachine) (Object) this;
         RecipeCraftingContext context = cir.getReturnValue();
-        if (context == null) {
+        if (context == null || MachineMaterialAnalyzer.isBlacklisted(machine)) {
             return;
         }
         try {
-            // 版本适配：2.2.2 的 getFoundComponents 是 Map<TileEntity, ProcessingComponent>，
-            // 2.3.x 变为按组分桶的 Map<Long, Map<TileEntity, ProcessingComponent>>。
-            // 统一按通配迭代，遇到嵌套 Map 就下钻一层。
-            Map<?, ?> components = controller.getFoundComponents();
-            if (components == null) {
-                return;
-            }
-            String machineName = machine.getRegistryName().toString();
-            for (Map.Entry<?, ?> entry : components.entrySet()) {
-                if (entry.getKey() instanceof TileEntity) {
-                    mmceaddition$injectForTile(machine, machineName, context, (TileEntity) entry.getKey());
-                } else if (entry.getValue() instanceof Map) {
-                    for (Object tile : ((Map<?, ?>) entry.getValue()).keySet()) {
-                        if (tile instanceof TileEntity) {
-                            mmceaddition$injectForTile(machine, machineName, context, (TileEntity) tile);
-                        }
-                    }
+            TileVirtualParallelHatch[] hatches = VirtualParallelManager.hatches(controller);
+            if (hatches.length == 0) return;
+            String machineName = null;
+            java.util.Set<String> applied = null;
+            Map<String, List<RecipeModifier>> index = null;
+            for (TileVirtualParallelHatch hatch : hatches) {
+                if (hatch.isInvalid()) continue;
+                ItemStack data = hatch.getDataStack();
+                if (data.isEmpty() || !ItemMachineData.hasUpgrades(data)) continue;
+                if (machineName == null) machineName = machine.getRegistryName().toString();
+                if (!machineName.equals(ItemMachineData.getMachineName(data))) continue;
+                if (index == null) index = modifierIndex(machine);
+                if (hatches.length > 1 && applied == null) applied = new java.util.HashSet<>();
+                for (String name : ItemMachineData.upgradeNames(data)) {
+                    List<RecipeModifier> modifiers = index.get(name);
+                    if (modifiers == null || modifiers.isEmpty() || (applied != null && !applied.add(name))) continue;
+                    context.addModifier(modifiers);
                 }
             }
-        } catch (Exception ignored) {
-            // 异步配方搜索线程与主线程并发读写的极端情况：放弃本次注入，不影响主流程
-        }
-    }
-
-    private void mmceaddition$injectForTile(DynamicMachine machine, String machineName,
-                                            RecipeCraftingContext context, TileEntity tile) {
-        if (!(tile instanceof TileVirtualParallelHatch)) {
-            return;
-        }
-        ItemStack data = ((TileVirtualParallelHatch) tile).getDataStack();
-        if (data.isEmpty() || !machineName.equals(ItemMachineData.getMachineName(data))) {
-            return;
-        }
-        Map<String, Integer> upgrades = ItemMachineData.getUpgrades(data);
-        if (upgrades.isEmpty()) {
-            return;
-        }
-        Map<String, List<RecipeModifier>> index = modifierIndex(machine);
-        for (Map.Entry<String, Integer> entry : upgrades.entrySet()) {
-            List<RecipeModifier> modifiers = index.get(entry.getKey());
-            if (modifiers == null || modifiers.isEmpty()) {
-                continue;
-            }
-            // 每种升级只应用一次：数量已用于并行类折算；产出类 modifier 建索引时已剔除
-            context.addModifier(modifiers);
+        } catch (Exception e) {
+            com.github.aeddddd.mmceaddition.MMCEAddition.LOGGER.warn("应用虚拟升级失败：{}", machine.getRegistryName(), e);
         }
     }
 
@@ -109,6 +87,11 @@ public abstract class DynamicMachineMixin {
      */
     private static Map<String, List<RecipeModifier>> modifierIndex(DynamicMachine machine) {
         synchronized (MODIFIER_INDEX) {
+            long generation = MachineMaterialAnalyzer.generation();
+            if (mmceaddition$indexGeneration != generation) {
+                MODIFIER_INDEX.clear();
+                mmceaddition$indexGeneration = generation;
+            }
             Map<String, List<RecipeModifier>> cached = MODIFIER_INDEX.get(machine);
             if (cached != null) {
                 return cached;

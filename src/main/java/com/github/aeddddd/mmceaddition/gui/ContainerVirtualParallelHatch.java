@@ -83,12 +83,13 @@ public class ContainerVirtualParallelHatch extends Container {
 
     @Override
     public boolean canInteractWith(EntityPlayer player) {
-        return owner.getWorld().getTileEntity(owner.getPos()) == owner &&
+        return player.world == owner.getWorld() && !owner.isInvalid() && owner.getWorld().getTileEntity(owner.getPos()) == owner &&
                 player.getDistanceSq(owner.getPos().add(0.5, 0.5, 0.5)) <= 64.0;
     }
 
     @Override
     public ItemStack transferStackInSlot(EntityPlayer player, int index) {
+        if (index < 0 || index >= inventorySlots.size()) return ItemStack.EMPTY;
         Slot slot = inventorySlots.get(index);
         if (slot == null || !slot.getHasStack()) {
             return ItemStack.EMPTY;
@@ -167,7 +168,7 @@ public class ContainerVirtualParallelHatch extends Container {
             if (slot != 0 || amount <= 0 || tile.getDataStack().isEmpty()) {
                 return ItemStack.EMPTY;
             }
-            ItemStack result = tile.getDataStack().copy();
+            ItemStack result = tile.getDataStack();
             result.setCount(1);
             if (!simulate) {
                 tile.setDataStack(ItemStack.EMPTY);

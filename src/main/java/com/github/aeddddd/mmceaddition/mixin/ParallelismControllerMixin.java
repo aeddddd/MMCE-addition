@@ -5,6 +5,8 @@ import com.github.aeddddd.mmceaddition.parallel.FakeParallelMigrator;
 import com.github.aeddddd.mmceaddition.parallel.IMigratedParallelismHolder;
 import com.github.aeddddd.mmceaddition.virtual.MachineMaterialAnalyzer;
 import com.github.aeddddd.mmceaddition.virtual.VirtualParallelManager;
+import com.github.aeddddd.mmceaddition.virtual.TileVirtualParallelHatch;
+import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 import hellfirepvp.modularmachinery.common.machine.DynamicMachine;
 import hellfirepvp.modularmachinery.common.tiles.base.TileMultiblockMachineController;
 import org.spongepowered.asm.mixin.Mixin;
@@ -33,6 +35,30 @@ public abstract class ParallelismControllerMixin implements IMigratedParallelism
     /** 迁移并行度缓存：-1 = 未初始化，1 = 无并行，>1 = 有效并行度。 */
     @Unique
     private volatile int mmceaddition$migratedParallelism = -1;
+    @Unique private volatile long mmceaddition$generation = -1;
+    @Unique private volatile TileVirtualParallelHatch[] mmceaddition$hatches;
+
+    @Override
+    public TileVirtualParallelHatch[] mmceaddition$virtualHatches() {
+        return mmceaddition$hatches;
+    }
+
+    // MMCE 的结构事件没有投递到 Forge。两个控制器子类都调用基类的 updateComponents。
+    @Inject(method = "updateComponents()V", at = @At("RETURN"), remap = false)
+    private void mmceaddition$refreshStructure(CallbackInfo ci) {
+        TileMultiblockMachineController controller = (TileMultiblockMachineController) (Object) this;
+        mmceaddition$hatches = VirtualParallelManager.findHatches(controller);
+        mmceaddition$migratedParallelism = -1;
+        if (MMCEAdditionConfig.enableFakeParallelMigration) FakeParallelMigrator.recomputeForController(controller);
+        mmceaddition$generation = MachineMaterialAnalyzer.generation();
+    }
+
+    @Inject(method = "resetMachine(Z)V", at = @At("RETURN"), remap = false)
+    private void mmceaddition$resetStructure(boolean clear, CallbackInfo ci) {
+        mmceaddition$hatches = null;
+        mmceaddition$migratedParallelism = -1;
+        com.github.aeddddd.mmceaddition.util.FailureDetails.clear((TileMultiblockMachineController) (Object) this);
+    }
 
     @Override
     public int mmceaddition$getMigratedParallelism() {
@@ -54,16 +80,18 @@ public abstract class ParallelismControllerMixin implements IMigratedParallelism
         int value = cir.getReturnValue();
 
         // ---- 伪并行迁移乘区 ----
-        if (FakeParallelMigrator.hasGrants(machine)) {
+        if (MMCEAdditionConfig.enableFakeParallelMigration && FakeParallelMigrator.hasGrants(machine)) {
             // MMCE 先注册机器、后加载配方，迁移时还拿不到配方对象，
             // 因此配方级并行开关（MachineRecipe#parallelized）在这里懒强制。
             FakeParallelMigrator.ensureRecipesParallelized(machine);
 
             int migrated = this.mmceaddition$migratedParallelism;
-            if (migrated < 0) {
+            long generation = MachineMaterialAnalyzer.generation();
+            if (migrated < 0 || mmceaddition$generation != generation) {
                 // 惰性计算：computeForController 只读 foundModifiers（ConcurrentHashMap），异步线程安全
                 migrated = FakeParallelMigrator.computeForController((TileMultiblockMachineController) (Object) this);
                 this.mmceaddition$migratedParallelism = migrated;
+                mmceaddition$generation = generation;
             }
             if (migrated > 1) {
                 int cap = machine.getMaxParallelism();
@@ -79,17 +107,11 @@ public abstract class ParallelismControllerMixin implements IMigratedParallelism
             VirtualParallelManager.ensureRecipesParallelized(machine);
             int factor = VirtualParallelManager.computeVirtualFactor((TileMultiblockMachineController) (Object) this);
             if (factor > 0) {
-                // long 累乘防溢出，最终钳制到配置的全局上限
-                long multiplied = (long) value * (1L + factor);
-                int virtualCap = Math.max(1, MMCEAdditionConfig.virtualParallelCap);
-                int virtualValue = (int) Math.min(multiplied, virtualCap);
-                if (virtualValue > value) {
-                    value = virtualValue;
-                }
+                value = VirtualParallelManager.combine(value, factor, MMCEAdditionConfig.virtualParallelCap);
             }
         }
 
-        if (value > cir.getReturnValue()) {
+        if (value != cir.getReturnValue()) {
             cir.setReturnValue(value);
         }
     }

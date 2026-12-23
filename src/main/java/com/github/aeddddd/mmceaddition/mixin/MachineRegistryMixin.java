@@ -19,7 +19,7 @@ import java.util.Collections;
  * 触发伪并行迁移扫描（{@link FakeParallelMigrator}）与虚拟并行初始化。
  * <p>
  * 迁移是幂等的：迁移器内部按机器对象身份去重，
- * reload 产生的新机器对象会被重新扫描并覆盖旧的授权表。
+ * reload 可更新现有机器，须重新读取注册表中的实际实例。
  * <p>
  * 注：registerMachines/reloadMachine 在 2.2.2 与 2.3.x 的签名一致（均为 Collection），
  * 无需版本适配。
@@ -34,7 +34,14 @@ public class MachineRegistryMixin {
 
     @Inject(method = "reloadMachine", at = @At("RETURN"), remap = false)
     private static void mmceaddition$onReload(Collection<DynamicMachine> machines, CallbackInfo ci) {
-        mmceaddition$afterRegister(machines);
+        java.util.List<DynamicMachine> updated = new java.util.ArrayList<>();
+        for (DynamicMachine machine : machines) {
+            DynamicMachine actual = MachineRegistry.getRegistry().getMachine(machine.getRegistryName());
+            if (actual != null) updated.add(actual);
+        }
+        FakeParallelMigrator.invalidateReloaded(updated);
+        VirtualParallelManager.invalidateRecipes();
+        mmceaddition$afterRegister(updated);
     }
 
     private static void mmceaddition$afterRegister(Collection<DynamicMachine> machines) {
@@ -48,5 +55,7 @@ public class MachineRegistryMixin {
         VirtualParallelManager.onMachinesRegistered(machines);
         // 配方加和：清空可加和配方缓存，下次配方完成时按最新配方重新识别
         RecipeOutputSummator.onMachinesRegistered();
+        com.github.aeddddd.mmceaddition.virtual.MachineMaterialAnalyzer.invalidateAll();
+        com.github.aeddddd.mmceaddition.search.IndexedSearch.invalidate();
     }
 }

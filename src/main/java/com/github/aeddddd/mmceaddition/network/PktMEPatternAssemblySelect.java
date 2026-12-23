@@ -18,24 +18,28 @@ import net.minecraftforge.fml.common.network.simpleimpl.MessageContext;
 public class PktMEPatternAssemblySelect implements IMessage {
 
     private int slotIndex;
+    private int windowId;
     public BlockPos pos;
 
     public PktMEPatternAssemblySelect() {
     }
 
-    public PktMEPatternAssemblySelect(int slotIndex, BlockPos pos) {
+    public PktMEPatternAssemblySelect(int slotIndex, BlockPos pos, int windowId) {
+        this.windowId = windowId;
         this.slotIndex = slotIndex;
         this.pos = pos;
     }
 
     @Override
     public void fromBytes(ByteBuf buf) {
+        windowId = buf.readInt();
         this.slotIndex = buf.readInt();
         this.pos = new BlockPos(buf.readInt(), buf.readInt(), buf.readInt());
     }
 
     @Override
     public void toBytes(ByteBuf buf) {
+        buf.writeInt(windowId);
         buf.writeInt(slotIndex);
         buf.writeInt(pos.getX());
         buf.writeInt(pos.getY());
@@ -54,7 +58,7 @@ public class PktMEPatternAssemblySelect implements IMessage {
                 }
                 com.github.aeddddd.mmceaddition.gui.ContainerMEPatternAssembly container =
                         (com.github.aeddddd.mmceaddition.gui.ContainerMEPatternAssembly) player.openContainer;
-                if (!container.getOwner().getPos().equals(message.pos)) {
+                if (container.windowId != message.windowId || !container.getOwner().getPos().equals(message.pos) || !container.canInteractWith(player)) {
                     return;
                 }
                 World world = player.world;
@@ -64,6 +68,7 @@ public class PktMEPatternAssemblySelect implements IMessage {
                 }
                 // 范围校验在 setSelectedSlot 内部完成
                 container.setSelectedSlot(message.slotIndex);
+                container.detectAndSendChanges();
             });
             return null;
         }

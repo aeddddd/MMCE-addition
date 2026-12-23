@@ -13,7 +13,7 @@ import javax.annotation.Nonnull;
  * 机器数据合并配方（无形）。
  * <p>
  * 把 2 个及以上相同机器的机器数据放入合成台，合并为一份，
- * 内部存储数量相加（int 上限钳制）。不同机器的数据不能混合。
+ * 内部数量、升级计数超出 int 时拒绝合并。不同机器的数据不能混合。
  * 合成消耗全部输入。
  */
 public class RecipeMachineDataMerge extends IForgeRegistryEntry.Impl<IRecipe> implements IRecipe {
@@ -79,6 +79,8 @@ public class RecipeMachineDataMerge extends IForgeRegistryEntry.Impl<IRecipe> im
     private MergeTarget findMergeTarget(InventoryCrafting inv) {
         String machine = null;
         int pieces = 0;
+        long total = 0;
+        java.util.Map<String, Long> upgrades = new java.util.HashMap<>();
         for (int i = 0; i < inv.getSizeInventory(); i++) {
             ItemStack stack = inv.getStackInSlot(i);
             if (stack.isEmpty()) {
@@ -88,8 +90,13 @@ public class RecipeMachineDataMerge extends IForgeRegistryEntry.Impl<IRecipe> im
                 return null;
             }
             String name = ItemMachineData.getMachineName(stack);
-            if (name == null) {
+            int count = ItemMachineData.getCount(stack);
+            total += count;
+            if (name == null || count <= 0 || total > Integer.MAX_VALUE) {
                 return null;
+            }
+            for (java.util.Map.Entry<String, Integer> upgrade : ItemMachineData.getUpgrades(stack).entrySet()) {
+                if (upgrade.getValue() < 0 || upgrades.merge(upgrade.getKey(), upgrade.getValue().longValue(), Long::sum) > Integer.MAX_VALUE) return null;
             }
             if (machine == null) {
                 machine = name;

@@ -4,7 +4,6 @@ import com.github.aeddddd.mmceaddition.MMCEAddition;
 import com.github.aeddddd.mmceaddition.MMCEAdditionCreativeTab;
 import com.github.aeddddd.mmceaddition.gui.GuiHandler;
 import com.github.aeddddd.mmceaddition.tile.TileMEAsyncItemOutputBus;
-import hellfirepvp.modularmachinery.common.block.BlockMachineComponent;
 import net.minecraft.block.material.Material;
 import net.minecraft.block.state.IBlockState;
 import net.minecraft.entity.player.EntityPlayer;
@@ -34,7 +33,7 @@ import javax.annotation.Nullable;
  *   <li>被 Mixin 的结构匹配逻辑识别</li>
  * </ul>
  */
-public class BlockMEAsyncItemOutputBus extends BlockMachineComponent {
+public class BlockMEAsyncItemOutputBus extends BlockStoredComponent {
 
     /**
      * 构造方块并设置基本属性。

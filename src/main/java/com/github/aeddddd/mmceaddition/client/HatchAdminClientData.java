@@ -20,6 +20,9 @@ public final class HatchAdminClientData {
     }
 
     public static boolean profilerEnabled;
+    public static long viewId;
+    public static int mask, filter, order, dimension;
+    public static double[] serverChart = new double[0], cycleChart = new double[0], hatchChart = new double[0];
 
     // ---- 服务器整体 ----
     public static double serverMspt;
@@ -35,6 +38,7 @@ public final class HatchAdminClientData {
     public static long mgrTotalInjectedItems;
     public static long mgrTotalInjectedFluids;
     public static long mgrTotalOps;
+    public static long[] inputStats = new long[12];
     public static final int[] mgrRegistered = new int[4];
     public static final int[] mgrDirty = new int[4];
     public static long[] mgrCycleHistory = new long[0];
@@ -57,6 +61,14 @@ public final class HatchAdminClientData {
 
     /** 由 {@link PktHatchAdminSync.Handler} 在客户端主线程调用。 */
     public static void accept(PktHatchAdminSync sync) {
+        viewId = sync.viewId;
+        mask = sync.mask;
+        filter = sync.filter;
+        order = sync.order;
+        dimension = sync.dimension;
+        serverChart = java.util.Arrays.stream(sync.serverTickHistory).mapToDouble(v -> v / 1000.0).toArray();
+        cycleChart = java.util.Arrays.stream(sync.mgrCycleHistory).asDoubleStream().toArray();
+        hatchChart = java.util.Arrays.stream(sync.profilerNanosHistory).mapToDouble(v -> v / 1000.0).toArray();
         profilerEnabled = sync.profilerEnabled;
         serverMspt = sync.serverMspt;
         serverTps = sync.serverTps;
@@ -68,6 +80,7 @@ public final class HatchAdminClientData {
         mgrTotalInjectedItems = sync.mgrTotalInjectedItems;
         mgrTotalInjectedFluids = sync.mgrTotalInjectedFluids;
         mgrTotalOps = sync.mgrTotalOps;
+        inputStats = sync.inputStats;
         System.arraycopy(sync.mgrRegistered, 0, mgrRegistered, 0, 4);
         System.arraycopy(sync.mgrDirty, 0, mgrDirty, 0, 4);
         mgrCycleHistory = sync.mgrCycleHistory;

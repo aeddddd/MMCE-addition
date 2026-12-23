@@ -13,11 +13,11 @@ import net.minecraftforge.fml.common.network.simpleimpl.MessageContext;
 /**
  * 客户端 → 服务端：批量操作（自动 IO 全开/全关、清空缓存）。
  * <p>
- * 操作作用于当前维度内匹配 {@link #typeMask} 的全部仓室。
+ * 操作仅作用于服务端下发的快照，selected 为 -1 时选整张列表。
  * 执行后回发一条聊天反馈与一份新的 {@link PktHatchAdminSync} 刷新 GUI。
  * <p>
  * 服务端处理前依次校验：发送者手持仓室管理工具、未被限流、action 为三个合法值之一、
- * typeMask 只含已定义的类型位；任一不满足即丢弃该包。
+ * 快照必须与玩家及当前维度匹配。
  */
 public class PktHatchAdminAction implements IMessage {
 
@@ -29,26 +29,30 @@ public class PktHatchAdminAction implements IMessage {
     public static final int ACTION_CLEAR_BUFFERS = 2;
 
     public byte action;
-    public int typeMask;
+    public long viewId;
+    public int selected;
 
     public PktHatchAdminAction() {
     }
 
-    public PktHatchAdminAction(int action, int typeMask) {
+    public PktHatchAdminAction(int action, long viewId, int selected) {
         this.action = (byte) action;
-        this.typeMask = typeMask;
+        this.viewId = viewId;
+        this.selected = selected;
     }
 
     @Override
     public void fromBytes(ByteBuf buf) {
         action = buf.readByte();
-        typeMask = buf.readInt();
+        viewId = buf.readLong();
+        selected = buf.readInt();
     }
 
     @Override
     public void toBytes(ByteBuf buf) {
         buf.writeByte(action);
-        buf.writeInt(typeMask);
+        buf.writeLong(viewId);
+        buf.writeInt(selected);
     }
 
     public static class Handler implements IMessageHandler<PktHatchAdminAction, IMessage> {
@@ -58,9 +62,9 @@ public class PktHatchAdminAction implements IMessage {
             EntityPlayerMP player = ctx.getServerHandler().player;
             player.getServerWorld().addScheduledTask(() -> {
                 // 服务端权威校验：只有手持仓室管理工具的玩家才能执行批量操作
-                if (!HatchAdminManager.isHoldingAdminTool(player)) {
+                if (!HatchAdminManager.mayManage(player)) {
                     if (MMCEAdditionConfig.debugHatchAdmin) {
-                        MMCEAddition.LOGGER.info("拒绝仓室管理批量操作：player={} 未手持工具",
+                        MMCEAddition.LOGGER.info("拒绝仓室管理批量操作：player={} 未手持工具或权限不足",
                                 player.getName());
                     }
                     return;
@@ -69,21 +73,24 @@ public class PktHatchAdminAction implements IMessage {
                 if (!HatchAdminManager.allowRate(player, HatchAdminManager.RATE_ACTION)) {
                     return;
                 }
-                // 类型掩码白名单钳制：越界位抹掉，抹成 0 即「不匹配任何仓室」
-                int typeMask = HatchAdminManager.sanitizeTypeMask(message.typeMask);
+                HatchAdminManager.Selection view = HatchAdminManager.consume(player, message.viewId);
+                if (view == null) {
+                    player.sendStatusMessage(new TextComponentTranslation("gui.hatchadmin.expired"), true);
+                    return;
+                }
                 int count;
                 String key;
                 switch (message.action) {
                     case ACTION_IO_ON:
-                        count = HatchAdminManager.applyAutoIO(player.getServerWorld(), typeMask, true);
+                        count = view.apply(player.getServerWorld(), message.selected, true);
                         key = "message.mmceaddition.hatch_admin.io_on";
                         break;
                     case ACTION_IO_OFF:
-                        count = HatchAdminManager.applyAutoIO(player.getServerWorld(), typeMask, false);
+                        count = view.apply(player.getServerWorld(), message.selected, false);
                         key = "message.mmceaddition.hatch_admin.io_off";
                         break;
                     case ACTION_CLEAR_BUFFERS:
-                        count = HatchAdminManager.clearBuffers(player.getServerWorld(), typeMask);
+                        count = view.apply(player.getServerWorld(), message.selected, null);
                         key = "message.mmceaddition.hatch_admin.cleared";
                         break;
                     default:
@@ -93,9 +100,7 @@ public class PktHatchAdminAction implements IMessage {
                         return;
                 }
                 player.sendMessage(new TextComponentTranslation(key, count));
-                // 操作后刷新 GUI 数据（保持类型筛选，网络过滤/排序复位为默认）
-                PacketHandler.INSTANCE.sendTo(PktHatchAdminSync.build(player.getServerWorld(),
-                        typeMask, HatchAdminManager.NET_ALL, HatchAdminManager.SORT_TYPE), player);
+                PacketHandler.INSTANCE.sendTo(PktHatchAdminSync.build(player, view.mask, view.filter, view.order), player);
             });
             return null;
         }

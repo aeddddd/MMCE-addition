@@ -55,7 +55,7 @@ import javax.annotation.Nullable;
  * 绕过 MMCE 单 Tile 单组件的限制。
  */
 public class TileMEOutputAssembly extends TileColorableMachineComponent
-        implements MachineComponentTile, IActionHost, IGridProxyable, IBufferObserver, IBufferViewProvider {
+        implements com.github.aeddddd.mmceaddition.util.IAutoIOControllable, MachineComponentTile, IActionHost, IGridProxyable, IBufferObserver, IBufferViewProvider {
 
     /**
      * 物品/流体输出缓冲（Long 上限），产出由管理器批量注入 AE。
@@ -70,6 +70,15 @@ public class TileMEOutputAssembly extends TileColorableMachineComponent
      * 网络 RF 能源处理器：把"当前能量/提取/接收"直接映射为 AE 网络 RF 存量的查询、扣除与回注。
      */
     private final NetworkEnergyHandler energyHandler = new NetworkEnergyHandler();
+
+    private final ProcessingComponent<IItemHandlerModifiable> itemOutputComponent =
+            new ProcessingComponent<>(new OutputAssemblyItemOutputBus(this), itemHandler, null);
+    private final ProcessingComponent<IFluidHandler> fluidOutputComponent =
+            new ProcessingComponent<>(new OutputAssemblyFluidOutputHatch(this), fluidHandler, null);
+    private final ProcessingComponent<IEnergyHandlerAsync> energyInputComponent =
+            new ProcessingComponent<>(new OutputAssemblyEnergyInputHatch(this), energyHandler, null);
+    private final ProcessingComponent<IEnergyHandlerAsync> energyOutputComponent =
+            new ProcessingComponent<>(new OutputAssemblyEnergyOutputHatch(this), energyHandler, null);
 
     private final AENetworkProxy proxy;
     private final IActionSource source;
@@ -93,29 +102,29 @@ public class TileMEOutputAssembly extends TileColorableMachineComponent
     @Nullable
     @Override
     public MachineComponent<?> provideComponent() {
-        return new OutputAssemblyItemOutputBus(this);
+        return itemOutputComponent.getComponent();
     }
 
     public ProcessingComponent<IItemHandlerModifiable> createItemOutputProcessingComponent() {
-        return new ProcessingComponent<>(new OutputAssemblyItemOutputBus(this), itemHandler, null);
+        return itemOutputComponent;
     }
 
     public ProcessingComponent<IFluidHandler> createFluidOutputProcessingComponent() {
-        return new ProcessingComponent<>(new OutputAssemblyFluidOutputHatch(this), fluidHandler, null);
+        return fluidOutputComponent;
     }
 
     /**
      * 能源输入组件：机器能耗直接消耗 AE 网络存储的 RF（需 AE2Enhanced）。
      */
     public ProcessingComponent<IEnergyHandlerAsync> createEnergyInputProcessingComponent() {
-        return new ProcessingComponent<>(new OutputAssemblyEnergyInputHatch(this), energyHandler, null);
+        return energyInputComponent;
     }
 
     /**
      * 能源输出组件：机器产电直接回注 AE 网络（需 ae2e insertEnergy API）。
      */
     public ProcessingComponent<IEnergyHandlerAsync> createEnergyOutputProcessingComponent() {
-        return new ProcessingComponent<>(new OutputAssemblyEnergyOutputHatch(this), energyHandler, null);
+        return energyOutputComponent;
     }
 
     /**
@@ -230,6 +239,7 @@ public class TileMEOutputAssembly extends TileColorableMachineComponent
 
     @Override
     public void gridChanged() {
+        if (itemBuffer != null && fluidBuffer != null && hasAnyOutput()) onBufferNonEmpty();
     }
 
     @Nonnull
@@ -312,9 +322,19 @@ public class TileMEOutputAssembly extends TileColorableMachineComponent
         return super.getCapability(capability, facing);
     }
 
+    private volatile boolean autoIO = true;
+
+    @Override public boolean mmceaddition$isAutoIOEnabled() { return autoIO; }
+
+    @Override public void mmceaddition$setAutoIOEnabled(boolean enabled) {
+        autoIO = enabled;
+        if (enabled) MEAsyncOutputManager.INSTANCE.markDirty(this);
+    }
+
     @Override
     public void readCustomNBT(NBTTagCompound compound) {
         super.readCustomNBT(compound);
+        autoIO = !compound.hasKey("mmceAutoIO") || compound.getBoolean("mmceAutoIO");
         try {
             proxy.readFromNBT(compound);
         } catch (IllegalStateException e) {
@@ -331,6 +351,7 @@ public class TileMEOutputAssembly extends TileColorableMachineComponent
     @Override
     public void writeCustomNBT(NBTTagCompound compound) {
         super.writeCustomNBT(compound);
+        compound.setBoolean("mmceAutoIO", autoIO);
         proxy.writeToNBT(compound);
         NBTTagCompound itemTag = new NBTTagCompound();
         itemBuffer.writeToNBT(itemTag);
@@ -350,6 +371,7 @@ public class TileMEOutputAssembly extends TileColorableMachineComponent
         NBTTagCompound fluidTag = new NBTTagCompound();
         fluidBuffer.writeToNBT(fluidTag);
         compound.setTag("FluidBuffer", fluidTag);
+        if (!autoIO) compound.setBoolean("mmceAutoIO", false);
     }
 
     /**
@@ -362,11 +384,17 @@ public class TileMEOutputAssembly extends TileColorableMachineComponent
         if (compound.hasKey("FluidBuffer")) {
             fluidBuffer.readFromNBT(compound.getCompoundTag("FluidBuffer"));
         }
+        autoIO = !compound.hasKey("mmceAutoIO") || compound.getBoolean("mmceAutoIO");
+        if (autoIO) MEAsyncOutputManager.INSTANCE.markDirty(this);
+        markDirty();
     }
 
     /**
      * 缓冲区观察者回调：缓冲区从空变非空时把本 Tile 标记为待处理。
      */
+    @Override public void onBufferChanged() { IBufferObserver.requestSave(this); }
+    @Override public void onNewVariant() { onBufferNonEmpty(); }
+
     @Override
     public void onBufferNonEmpty() {
         if (world != null && !world.isRemote) {

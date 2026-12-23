@@ -29,11 +29,18 @@ public enum ServerTickMonitor {
 
     private long tickStartNanos;
 
+    public void reset() {
+        java.util.Arrays.fill(historyMicros, 0);
+        index = count = 0;
+        tickStartNanos = 0;
+    }
+
     @SubscribeEvent
     public void onServerTick(TickEvent.ServerTickEvent event) {
         if (event.phase == TickEvent.Phase.START) {
             tickStartNanos = System.nanoTime();
         } else {
+            HatchProfiler.INSTANCE.onServerTick();
             int micros = (int) ((System.nanoTime() - tickStartNanos) / 1000);
             historyMicros[index] = micros;
             index = (index + 1) % HISTORY;

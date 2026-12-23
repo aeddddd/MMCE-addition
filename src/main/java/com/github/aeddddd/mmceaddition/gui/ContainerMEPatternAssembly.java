@@ -1,11 +1,14 @@
 package com.github.aeddddd.mmceaddition.gui;
 
+import com.github.aeddddd.mmceaddition.util.FluidVariant;
 import appeng.api.implementations.ICraftingPatternItem;
 import com.github.aeddddd.mmceaddition.tile.TileMEPatternAssembly;
 import com.github.aeddddd.mmceaddition.tile.slot.PatternAssemblySlot;
 import net.minecraft.entity.player.EntityPlayer;
 import net.minecraft.inventory.Container;
+import net.minecraft.inventory.ClickType;
 import net.minecraft.inventory.IContainerListener;
+import com.github.aeddddd.mmceaddition.network.PktPatternStatus;
 import net.minecraft.inventory.Slot;
 import net.minecraft.item.ItemStack;
 import net.minecraftforge.items.IItemHandlerModifiable;
@@ -24,15 +27,15 @@ import java.util.List;
  * <ul>
  *   <li>36 个样板槽：9x4，起始 (8, 28)，与 MMCE 一致</li>
  *   <li>玩家背包：起始 (8, 114)，快捷栏 y=172，与 MMCE 一致</li>
- *   <li>右侧缓冲面板：选中槽的输入缓冲 3x3（起始 (190, 20)）与输出缓冲 3x3（起始 (190, 92)）</li>
- *   <li>12 个催化剂槽：6x2，起始 (8, 204)，位于向下扩展的面板区域</li>
+ *   <li>右侧缓冲面板：输入、输出各 18 槽，四列排列</li>
+ *   <li>12 个催化剂槽：6x2，起始 (8, 200)，位于向下扩展的面板区域</li>
  * </ul>
  * 选中样板槽的状态保存在容器实例上（每个玩家独立），
  * 通过 window property 同步到客户端，避免了多名玩家同时打开时互相干扰。
  */
 public class ContainerMEPatternAssembly extends Container {
 
-    public static final int PATTERNS = TileMEPatternAssembly.PATTERNS;
+    public static final int PATTERNS = TileMEPatternAssembly.PAGE_SIZE;
     public static final int CATALYST_SLOTS = TileMEPatternAssembly.SLOT_CATALYST_COUNT;
     public static final int BUFFER_SLOTS = SelectedSlotBufferHandler.TOTAL_SLOTS;
     public static final int PLAYER_START = PATTERNS + CATALYST_SLOTS + BUFFER_SLOTS;
@@ -42,6 +45,8 @@ public class ContainerMEPatternAssembly extends Container {
 
     /** 当前选中的样板槽索引（每个容器实例独立，服务端权威）。 */
     private int selectedSlot = 0;
+    public PktPatternStatus status;
+    private int statusTick;
 
     /** 缓冲面板的滚动偏移（变体数，服务端权威；输入/输出缓冲共用）。 */
     private int bufferScrollOffset = 0;
@@ -61,12 +66,19 @@ public class ContainerMEPatternAssembly extends Container {
         this.owner = owner;
         this.bufferHandler = new SelectedSlotBufferHandler(this);
 
-        // 36 个样板槽：9 列 x 4 行，起始 (8, 28)
+        // 客户端只保留当前窗口，避免跨页同一位置的相同物品被增量同步跳过。
+        IItemHandlerModifiable page = player.world.isRemote
+                ? new net.minecraftforge.items.ItemStackHandler(PATTERNS)
+                : new PatternPage(owner.getPatterns(), this::pageStart);
         for (int i = 0; i < PATTERNS; i++) {
             final int slotIndex = i;
             int x = 8 + (i % 9) * 18;
             int y = 28 + (i / 9) * 18;
-            addSlotToContainer(new SlotItemHandler(owner.getPatterns(), slotIndex, x, y) {
+            addSlotToContainer(new SlotItemHandler(page, slotIndex, x, y) {
+                @Override public boolean canTakeStack(EntityPlayer player) {
+                    return !owner.routing.running(pageStart() + slotIndex) && super.canTakeStack(player);
+                }
+
                 @Override
                 public boolean isItemValid(ItemStack stack) {
                     return !stack.isEmpty() && stack.getItem() instanceof ICraftingPatternItem;
@@ -74,25 +86,31 @@ public class ContainerMEPatternAssembly extends Container {
             });
         }
 
-        // 12 个催化剂槽：6 列 x 2 行，起始 (8, 230)
-        CatalystItemHandler catalystHandler = new CatalystItemHandler(this);
+        // 催化剂区与右侧缓冲区均适配 240 像素高的窗口。
+        // 原版只同步发生变化的格子。即便两个样板的催化剂完全相同，客户端也必须
+        // 沿用上一次显示的内容，不能改读另一个尚未同步的 Tile 槽。
+        IItemHandlerModifiable catalystHandler = catalystInventory(player.world.isRemote, this);
         for (int i = 0; i < CATALYST_SLOTS; i++) {
             int x = 8 + (i % 6) * 18;
-            int y = 230 + (i / 6) * 18;
+            int y = 200 + (i / 6) * 18;
             addSlotToContainer(new SlotItemHandler(catalystHandler, i, x, y) {
                 @Override
                 public boolean isItemValid(ItemStack stack) {
                     return !stack.isEmpty();
                 }
+
+                @Override
+                public void onSlotChanged() {
+                    super.onSlotChanged();
+                    if (!player.world.isRemote) owner.markDirty();
+                }
             });
         }
 
-        // 当前选中样板槽的输入/输出缓冲槽：右侧面板，3 列 × 6 行，
-        // 输入缓冲起始 (190, 30)（完整落在列表凹槽 y28..151 内），输出缓冲起始 (190, 172)
-        // （覆盖死槽位后的深灰区域起，向下无缝延伸到扩展面板右侧）。
+        // 右侧各四列，末行显示两个槽。
         for (int i = 0; i < BUFFER_SLOTS; i++) {
-            int x = 190 + (i % 3) * 18;
-            int y = (i < 18 ? 30 : 172) + ((i % 18) / 3) * 18;
+            int x = 181 + ((i % 18) % 4) * 18;
+            int y = (i < 18 ? 25 : 134) + ((i % 18) / 4) * 18;
             addSlotToContainer(new BufferSlot(bufferHandler, i, x, y));
         }
 
@@ -113,6 +131,10 @@ public class ContainerMEPatternAssembly extends Container {
         return owner;
     }
 
+    static IItemHandlerModifiable catalystInventory(boolean client, ContainerMEPatternAssembly container) {
+        return client ? new net.minecraftforge.items.ItemStackHandler(CATALYST_SLOTS) : new CatalystItemHandler(container);
+    }
+
     public SelectedSlotBufferHandler getBufferHandler() {
         return bufferHandler;
     }
@@ -121,15 +143,45 @@ public class ContainerMEPatternAssembly extends Container {
         return selectedSlot;
     }
 
+    public int pageStart() { return selectedSlot / PATTERNS * PATTERNS; }
+
+    static final class PatternPage implements IItemHandlerModifiable {
+        private final IItemHandlerModifiable inventory;
+        private final java.util.function.IntSupplier offset;
+
+        PatternPage(IItemHandlerModifiable inventory, java.util.function.IntSupplier offset) {
+            this.inventory = inventory;
+            this.offset = offset;
+        }
+
+        private int index(int cell) {
+            if (cell < 0 || cell >= PATTERNS) throw new IndexOutOfBoundsException();
+            return offset.getAsInt() + cell;
+        }
+
+        public int getSlots() { return PATTERNS; }
+        public int getSlotLimit(int cell) { return inventory.getSlotLimit(index(cell)); }
+        public ItemStack getStackInSlot(int cell) { return inventory.getStackInSlot(index(cell)); }
+        public void setStackInSlot(int cell, ItemStack stack) { inventory.setStackInSlot(index(cell), stack); }
+        public ItemStack insertItem(int cell, ItemStack stack, boolean simulate) {
+            return inventory.insertItem(index(cell), stack, simulate);
+        }
+        public ItemStack extractItem(int cell, int amount, boolean simulate) {
+            return inventory.extractItem(index(cell), amount, simulate);
+        }
+    }
+
     /**
      * 设置当前选中的样板槽（带范围校验）。
-     * 服务端由网络包处理器调用，客户端由 GUI 中键点击直接调用。
+     * 服务端由网络包处理器调用，客户端按窗口属性同步。
      */
     public void setSelectedSlot(int slot) {
-        if (slot >= 0 && slot < PATTERNS) {
+        if (slot >= 0 && slot < TileMEPatternAssembly.PATTERNS) {
+            if (slot != selectedSlot) status = null;
             this.selectedSlot = slot;
             // 切换槽位时回到顶部，避免沿用上一个槽的滚动位置。
             this.bufferScrollOffset = 0;
+            if (owner.getWorld() != null && !owner.getWorld().isRemote) lastSyncedScrollOffset = -1;
         }
     }
 
@@ -139,7 +191,7 @@ public class ContainerMEPatternAssembly extends Container {
 
     /** 设置缓冲面板滚动偏移（下限 0；上限由服务端按缓冲实际变体数钳制）。 */
     public void setBufferScrollOffset(int offset) {
-        this.bufferScrollOffset = Math.max(0, offset);
+        this.bufferScrollOffset = Math.min(maxBufferScrollOffset, Math.max(0, offset));
     }
 
     public int getMaxBufferScrollOffset() {
@@ -148,27 +200,36 @@ public class ContainerMEPatternAssembly extends Container {
 
     @Override
     public boolean canInteractWith(EntityPlayer player) {
-        return owner.getWorld().getTileEntity(owner.getPos()) == owner &&
+        return player.world == owner.getWorld() && !owner.isInvalid() && owner.getWorld().getTileEntity(owner.getPos()) == owner &&
                 player.getDistanceSq(owner.getPos().add(0.5, 0.5, 0.5)) <= 64.0;
     }
 
     @Override
     public void detectAndSendChanges() {
-        super.detectAndSendChanges();
-
-        // 注意：先判断再遍历 listener，避免多名玩家同时打开时只有第一个收到同步包。
+        if (owner.getWorld() == null || owner.getWorld().isRemote) return;
+        maxBufferScrollOffset = computeMaxBufferScrollOffset();
+        bufferScrollOffset = Math.min(bufferScrollOffset, maxBufferScrollOffset);
+        bufferHandler.refresh();
+        // 先同步选中索引，再发送本次显示窗口内变化的格子。
+        boolean sendStatus = lastSyncedSelectedSlot != selectedSlot || ++statusTick >= 20;
         if (lastSyncedSelectedSlot != selectedSlot) {
             for (IContainerListener listener : listeners) {
                 listener.sendWindowProperty(this, 0, selectedSlot);
             }
             lastSyncedSelectedSlot = selectedSlot;
         }
+        super.detectAndSendChanges();
+        if (sendStatus) {
+            statusTick = 0;
+            PktPatternStatus packet = new PktPatternStatus(this);
+            for (IContainerListener listener : listeners) {
+                if (listener instanceof net.minecraft.entity.player.EntityPlayerMP)
+                    com.github.aeddddd.mmceaddition.network.PacketHandler.INSTANCE.sendTo(
+                            packet, (net.minecraft.entity.player.EntityPlayerMP) listener);
+            }
+        }
 
         // 滚动偏移上限随缓冲内容变化，超过上限时把偏移钳制回来并同步给客户端。
-        maxBufferScrollOffset = computeMaxBufferScrollOffset();
-        if (bufferScrollOffset > maxBufferScrollOffset) {
-            bufferScrollOffset = maxBufferScrollOffset;
-        }
         if (lastSyncedScrollOffset != bufferScrollOffset) {
             for (IContainerListener listener : listeners) {
                 listener.sendWindowProperty(this, 1, bufferScrollOffset);
@@ -195,7 +256,7 @@ public class ContainerMEPatternAssembly extends Container {
         if (changed) {
             System.arraycopy(counts, 0, lastSentBufferCounts, 0, BUFFER_SLOTS);
             com.github.aeddddd.mmceaddition.network.PktMEPatternAssemblyBufferCounts pkt =
-                    new com.github.aeddddd.mmceaddition.network.PktMEPatternAssemblyBufferCounts(counts);
+                    new com.github.aeddddd.mmceaddition.network.PktMEPatternAssemblyBufferCounts(windowId, counts);
             for (IContainerListener listener : listeners) {
                 if (listener instanceof net.minecraft.entity.player.EntityPlayerMP) {
                     com.github.aeddddd.mmceaddition.network.PacketHandler.INSTANCE.sendTo(
@@ -207,9 +268,10 @@ public class ContainerMEPatternAssembly extends Container {
         // 流体缓冲不参与物品槽同步：按内容签名比对，变化时全量推送流体种类与真实数量
         if (owner.getWorld() != null && !owner.getWorld().isRemote) {
             PatternAssemblySlot fluidSlot = owner.getSlots()[selectedSlot];
-            long inSig = fluidSignature(fluidSlot.getInputFluidBuffer());
-            long outSig = fluidSignature(fluidSlot.getOutputFluidBuffer());
-            if (inSig != lastFluidInSig || outSig != lastFluidOutSig) {
+            long inSig = fluidSlot.getInputFluidBuffer().revision();
+            long outSig = fluidSlot.getOutputFluidBuffer().revision();
+            if (lastFluidSlot != selectedSlot || inSig != lastFluidInSig || outSig != lastFluidOutSig) {
+                lastFluidSlot = selectedSlot;
                 lastFluidInSig = inSig;
                 lastFluidOutSig = outSig;
                 com.github.aeddddd.mmceaddition.network.PktMEPatternAssemblyFluidBuffers pkt =
@@ -227,6 +289,7 @@ public class ContainerMEPatternAssembly extends Container {
     /** 最近一次流体缓冲同步的内容签名（初始值强制首次推送）。 */
     private long lastFluidInSig = -1;
     private long lastFluidOutSig = -1;
+    private int lastFluidSlot = -1;
 
     /** 客户端缓存：选中槽的流体缓冲（由 PktMEPatternAssemblyFluidBuffers 同步）。 */
     private final List<FluidBufferEntry> clientFluidInput = new ArrayList<>();
@@ -249,51 +312,52 @@ public class ContainerMEPatternAssembly extends Container {
 
     /** 流体缓冲条目：流体 + 真实数量（long，mB）。 */
     public static class FluidBufferEntry {
+        public final FluidVariant variant;
         public final net.minecraftforge.fluids.Fluid fluid;
         public final long amount;
 
         public FluidBufferEntry(net.minecraftforge.fluids.Fluid fluid, long amount) {
-            this.fluid = fluid;
+            this(new FluidVariant(fluid, null), amount);
+        }
+
+        public FluidBufferEntry(FluidVariant variant, long amount) {
+            this.variant = variant;
+            this.fluid = variant.fluid;
             this.amount = amount;
         }
     }
 
-    /** 流体缓冲内容的 FNV 签名，用于变化检测。 */
-    private static long fluidSignature(com.github.aeddddd.mmceaddition.util.LongFluidBuffer buffer) {
-        long sig = 1469598103934665603L;
-        for (java.util.Map.Entry<net.minecraftforge.fluids.Fluid, Long> e : buffer.snapshot().entrySet()) {
-            sig = (sig ^ e.getKey().getName().hashCode()) * 1099511628211L;
-            sig = (sig ^ e.getValue()) * 1099511628211L;
-        }
-        return sig;
-    }
-
-    private static com.github.aeddddd.mmceaddition.network.PktMEPatternAssemblyFluidBuffers buildFluidPacket(
+    private com.github.aeddddd.mmceaddition.network.PktMEPatternAssemblyFluidBuffers buildFluidPacket(
             PatternAssemblySlot slot) {
+        net.minecraft.nbt.NBTTagCompound[] inTags, outTags;
         String[] inNames;
         long[] inAmounts;
         String[] outNames;
         long[] outAmounts;
-        java.util.Map<net.minecraftforge.fluids.Fluid, Long> inMap = slot.getInputFluidBuffer().snapshot();
-        java.util.Map<net.minecraftforge.fluids.Fluid, Long> outMap = slot.getOutputFluidBuffer().snapshot();
+        java.util.Map<FluidVariant, Long> inMap = slot.getInputFluidBuffer().variants();
+        java.util.Map<FluidVariant, Long> outMap = slot.getOutputFluidBuffer().variants();
         inNames = new String[inMap.size()];
+        inTags = new net.minecraft.nbt.NBTTagCompound[inMap.size()];
         inAmounts = new long[inMap.size()];
         int i = 0;
-        for (java.util.Map.Entry<net.minecraftforge.fluids.Fluid, Long> e : inMap.entrySet()) {
-            inNames[i] = e.getKey().getName();
+        for (java.util.Map.Entry<FluidVariant, Long> e : inMap.entrySet()) {
+            inNames[i] = e.getKey().fluid.getName();
+            inTags[i] = e.getKey().stack(1).tag;
             inAmounts[i] = e.getValue();
             i++;
         }
         outNames = new String[outMap.size()];
+        outTags = new net.minecraft.nbt.NBTTagCompound[outMap.size()];
         outAmounts = new long[outMap.size()];
         i = 0;
-        for (java.util.Map.Entry<net.minecraftforge.fluids.Fluid, Long> e : outMap.entrySet()) {
-            outNames[i] = e.getKey().getName();
+        for (java.util.Map.Entry<FluidVariant, Long> e : outMap.entrySet()) {
+            outNames[i] = e.getKey().fluid.getName();
+            outTags[i] = e.getKey().stack(1).tag;
             outAmounts[i] = e.getValue();
             i++;
         }
         return new com.github.aeddddd.mmceaddition.network.PktMEPatternAssemblyFluidBuffers(
-                inNames, inAmounts, outNames, outAmounts);
+                windowId, inNames, inAmounts, outNames, outAmounts).withTags(inTags, outTags);
     }
 
     /** 服务端：按当前选中槽输入/输出缓冲的变体数计算最大滚动偏移。 */
@@ -302,12 +366,10 @@ public class ContainerMEPatternAssembly extends Container {
             return maxBufferScrollOffset;
         }
         PatternAssemblySlot slot = owner.getSlots()[selectedSlot];
-        int max = Math.max(slot.getInputItemBuffer().snapshot().size(),
-                slot.getOutputItemBuffer().snapshot().size());
+        int max = Math.max(slot.getInputItemBuffer().size(), slot.getOutputItemBuffer().size());
         // 流体视图的条目数同样参与滚动上限
-        max = Math.max(max, Math.max(slot.getInputFluidBuffer().snapshot().size(),
-                slot.getOutputFluidBuffer().snapshot().size()));
-        return Math.max(0, max - SelectedSlotBufferHandler.SLOTS_PER_BUFFER);
+        max = Math.max(max, Math.max(slot.getInputFluidBuffer().size(), slot.getOutputFluidBuffer().size()));
+        return Math.max(0, Math.min(32767, max - SelectedSlotBufferHandler.SLOTS_PER_BUFFER));
     }
 
     @Override
@@ -323,7 +385,38 @@ public class ContainerMEPatternAssembly extends Container {
     }
 
     @Override
+    public ItemStack slotClick(int slotId, int button, ClickType type, EntityPlayer player) {
+        if (slotId >= 0 && slotId < PATTERNS && owner.routing.running(pageStart() + slotId)) return ItemStack.EMPTY;
+        if (slotId >= PATTERNS + CATALYST_SLOTS && slotId < PLAYER_START) {
+            if (player.world.isRemote) return ItemStack.EMPTY;
+            int cell = slotId - PATTERNS - CATALYST_SLOTS;
+            try {
+                if (type == ClickType.SWAP) BufferClicks.hotbar(bufferHandler, cell, player, button);
+                else if (type == ClickType.QUICK_MOVE) transferStackInSlot(player, slotId);
+                else if (type == ClickType.PICKUP) BufferClicks.pickup(bufferHandler, cell, player, button);
+                else if (type == ClickType.THROW) super.slotClick(slotId, button, type, player);
+                return ItemStack.EMPTY;
+            } finally {
+                BufferClicks.sync(this, player);
+            }
+        }
+        return super.slotClick(slotId, button, type, player);
+    }
+
+    @Override
+    public boolean canMergeSlot(ItemStack stack, Slot slot) {
+        return !(slot instanceof BufferSlot) && super.canMergeSlot(stack, slot);
+    }
+
+    private void restore(EntityPlayer player, int bufferIndex, ItemStack stack) {
+        bufferHandler.returnToBuffer(bufferIndex, stack);
+        if (!player.world.isRemote && !stack.isEmpty()) player.dropItem(stack, false);
+    }
+
+    @Override
     public ItemStack transferStackInSlot(EntityPlayer player, int index) {
+        if (index < 0 || index >= inventorySlots.size()) return ItemStack.EMPTY;
+        if (index < PATTERNS && owner.routing.running(pageStart() + index)) return ItemStack.EMPTY;
         Slot slot = inventorySlots.get(index);
         if (slot == null || !slot.getHasStack()) {
             return ItemStack.EMPTY;
@@ -341,11 +434,11 @@ public class ContainerMEPatternAssembly extends Container {
             ItemStack result = extracted.copy();
             if (!mergeItemStack(extracted, PLAYER_START, PLAYER_START + 36, false)) {
                 // 一个都放不进背包：整组退回缓冲，避免吞物品。
-                bufferHandler.returnToBuffer(bufferIndex, extracted);
+                restore(player, bufferIndex, extracted);
                 return ItemStack.EMPTY;
             }
             if (!extracted.isEmpty()) {
-                bufferHandler.returnToBuffer(bufferIndex, extracted);
+                restore(player, bufferIndex, extracted);
             }
             slot.onSlotChanged();
             return result;
@@ -385,6 +478,9 @@ public class ContainerMEPatternAssembly extends Container {
      * 缓冲槽：只显示当前选中样板槽的输入/输出缓冲，允许玩家取出。
      */
     public static class BufferSlot extends SlotItemHandler {
+        boolean hidden;
+        @Override @SideOnly(Side.CLIENT)
+        public boolean isEnabled() { return !hidden; }
 
         private final SelectedSlotBufferHandler handler;
 
@@ -423,11 +519,8 @@ public class ContainerMEPatternAssembly extends Container {
     }
 
     /**
-     * 当前选中样板槽的催化剂存储，包装为标准 {@link IItemHandlerModifiable}。
-     * <p>
-     * 催化剂槽直接使用 {@link SlotItemHandler}：放入走 setStackInSlot/insertItem，
-     * 取走出 decrStackSize → extractItem，Container 同步走 putStack → setStackInSlot，
-     * 全部为拷贝语义，杜绝旧实现（虚拟 Inventory 持有 Tile 内活引用）导致的物品丢失问题。
+     * 服务端的催化剂槽随本容器的选中项切换。原版合并会直接修改槽内已有堆，
+     * 由 Slot.onSlotChanged 通知保存；新放入的堆在 setCatalyst 时复制。
      */
     private static class CatalystItemHandler implements IItemHandlerModifiable {
 

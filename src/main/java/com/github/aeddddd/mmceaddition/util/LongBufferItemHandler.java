@@ -2,10 +2,7 @@ package com.github.aeddddd.mmceaddition.util;
 
 import hellfirepvp.modularmachinery.common.util.IItemHandlerImpl;
 import net.minecraft.item.ItemStack;
-import net.minecraft.util.EnumFacing;
 import net.minecraftforge.items.IItemHandlerModifiable;
-
-import javax.annotation.Nonnull;
 
 import javax.annotation.Nonnull;
 
@@ -38,25 +35,8 @@ public class LongBufferItemHandler extends IItemHandlerImpl {
     private final LongItemBuffer buffer;
 
     public LongBufferItemHandler(LongItemBuffer buffer) {
+        // 读写、槽数和两种复制方法均已重写，基类的占位库存无需随可见槽数扩展。
         this.buffer = buffer;
-
-        // 初始化 IItemHandlerImpl 的内部数组，使其与 VISIBLE_SLOTS 一致。
-        // 如果不做这一步，基类默认只有 1 个槽，MMCE 拷贝时可能出错。
-        this.allowAnySlots = false;
-        this.accessibleSides = new EnumFacing[0];
-        this.slotLimits = new int[VISIBLE_SLOTS];
-        this.inventory = new SlotStackHolder[VISIBLE_SLOTS];
-        for (int i = 0; i < VISIBLE_SLOTS; i++) {
-            this.slotLimits[i] = Integer.MAX_VALUE;
-            this.inventory[i] = new SlotStackHolder(i);
-            this.inventory[i].itemStack.set(ItemStack.EMPTY);
-        }
-        this.inSlots = new int[0];
-        this.outSlots = new int[VISIBLE_SLOTS];
-        for (int i = 0; i < VISIBLE_SLOTS; i++) {
-            this.outSlots[i] = i;
-        }
-        this.miscSlots = new int[0];
     }
 
     @Override
@@ -88,20 +68,17 @@ public class LongBufferItemHandler extends IItemHandlerImpl {
         if (stack.isEmpty()) {
             return ItemStack.EMPTY;
         }
-        long current = buffer.getAmount(new ItemVariant(stack));
-        long space = Long.MAX_VALUE - current;
-        if (space <= 0) {
-            return stack.copy();
+        // 实际插入由缓冲在同一把锁内判定余量，避免重复构造变体并深拷贝 NBT。
+        if (!simulate) {
+            return buffer.insert(stack);
         }
-        if (simulate) {
-            if (space >= stack.getCount()) {
-                return ItemStack.EMPTY;
-            }
-            ItemStack remainder = stack.copy();
-            remainder.setCount((int) (stack.getCount() - space));
-            return remainder;
+        long space = Long.MAX_VALUE - buffer.getAmount(new ItemVariant(stack));
+        if (space >= stack.getCount()) {
+            return ItemStack.EMPTY;
         }
-        return buffer.insert(stack);
+        ItemStack remainder = stack.copy();
+        remainder.setCount((int) (stack.getCount() - space));
+        return remainder;
     }
 
     @Nonnull
@@ -132,9 +109,7 @@ public class LongBufferItemHandler extends IItemHandlerImpl {
      */
     @Override
     public IItemHandlerImpl copy() {
-        LongItemBuffer copiedBuffer = new LongItemBuffer();
-        copiedBuffer.readFromNBT(bufferToNbt());
-        return new LongBufferItemHandler(copiedBuffer);
+        return new LongBufferItemHandler(buffer.copy());
     }
 
     @Override
@@ -147,12 +122,4 @@ public class LongBufferItemHandler extends IItemHandlerImpl {
         return this;
     }
 
-    /**
-     * 把缓冲区内容序列化为 NBT，用于 copy()。
-     */
-    private net.minecraft.nbt.NBTTagCompound bufferToNbt() {
-        net.minecraft.nbt.NBTTagCompound tag = new net.minecraft.nbt.NBTTagCompound();
-        buffer.writeToNBT(tag);
-        return tag;
-    }
 }

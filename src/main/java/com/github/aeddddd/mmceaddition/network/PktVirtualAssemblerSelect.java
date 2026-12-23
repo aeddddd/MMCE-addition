@@ -19,23 +19,27 @@ public class PktVirtualAssemblerSelect implements IMessage {
 
     private BlockPos pos;
     private String machineName;
+    private int windowId;
 
     public PktVirtualAssemblerSelect() {
     }
 
-    public PktVirtualAssemblerSelect(BlockPos pos, String machineName) {
+    public PktVirtualAssemblerSelect(BlockPos pos, int windowId, String machineName) {
+        this.windowId = windowId;
         this.pos = pos;
         this.machineName = machineName;
     }
 
     @Override
     public void fromBytes(ByteBuf buf) {
+        windowId = buf.readInt();
         pos = new BlockPos(buf.readInt(), buf.readInt(), buf.readInt());
         machineName = ByteBufUtils.readUTF8String(buf);
     }
 
     @Override
     public void toBytes(ByteBuf buf) {
+        buf.writeInt(windowId);
         buf.writeInt(pos.getX());
         buf.writeInt(pos.getY());
         buf.writeInt(pos.getZ());
@@ -52,7 +56,7 @@ public class PktVirtualAssemblerSelect implements IMessage {
                     return;
                 }
                 ContainerVirtualAssembler container = (ContainerVirtualAssembler) player.openContainer;
-                if (!container.getOwner().getPos().equals(message.pos)) {
+                if (container.windowId != message.windowId || !container.getOwner().getPos().equals(message.pos) || !container.canInteractWith(player)) {
                     return;
                 }
                 TileEntity tile = player.world.getTileEntity(message.pos);

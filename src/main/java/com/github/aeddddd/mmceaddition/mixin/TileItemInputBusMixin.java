@@ -2,8 +2,10 @@ package com.github.aeddddd.mmceaddition.mixin;
 
 import com.github.aeddddd.mmceaddition.manager.HatchProfiler;
 import com.github.aeddddd.mmceaddition.util.IAutoIOControllable;
+import com.github.aeddddd.mmceaddition.util.ItemBusTransfer;
 import hellfirepvp.modularmachinery.common.tiles.TileItemInputBus;
-import net.minecraft.tileentity.TileEntity;
+import hellfirepvp.modularmachinery.common.tiles.base.TileItemBus;
+import net.minecraftforge.items.IItemHandler;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
@@ -19,10 +21,21 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
  * HEAD 被取消时显式放弃本次计时，等价于该 tick 零耗时。
  */
 @Mixin(value = TileItemInputBus.class, remap = false)
-public abstract class TileItemInputBusMixin {
+public abstract class TileItemInputBusMixin extends TileItemBus {
+
+    // 只在 canWork 已放行、找到邻接容器后检查。每个方向沿用原版失败退避计数。
+    @Inject(method = "inputFromExternal(Lnet/minecraftforge/items/IItemHandler;)V",
+            at = @At("HEAD"), cancellable = true, remap = false, require = 0)
+    private void mmceaddition$skipFullInput(IItemHandler external, CallbackInfo ci) {
+        if (inventory != null && !ItemBusTransfer.canPull(inventory)) {
+            decrementSuccessCounter();
+            ci.cancel();
+        }
+    }
 
     @Inject(method = "doRestrictedTick", at = @At("HEAD"), cancellable = true, remap = false)
     private void mmceaddition$gateAutoIO(CallbackInfo ci) {
+        if (getWorld().isRemote) return;
         HatchProfiler.INSTANCE.begin(HatchProfiler.POINT_ITEM_INPUT_BUS);
         if (!((IAutoIOControllable) this).mmceaddition$isAutoIOEnabled()) {
             HatchProfiler.INSTANCE.abort(HatchProfiler.POINT_ITEM_INPUT_BUS);
@@ -32,9 +45,10 @@ public abstract class TileItemInputBusMixin {
 
     @Inject(method = "doRestrictedTick", at = @At("RETURN"), remap = false)
     private void mmceaddition$profileTick(CallbackInfo ci) {
+        if (getWorld().isRemote) return;
         long elapsedNanos = HatchProfiler.INSTANCE.end(HatchProfiler.POINT_ITEM_INPUT_BUS);
         if (elapsedNanos >= 0) {
-            HatchProfiler.INSTANCE.record((TileEntity) (Object) this, elapsedNanos);
+            HatchProfiler.INSTANCE.record(this, elapsedNanos);
         }
     }
 }

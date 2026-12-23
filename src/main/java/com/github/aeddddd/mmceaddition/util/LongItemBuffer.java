@@ -17,6 +17,23 @@ import java.util.Map;
  * 从而支持高频产出累积，再批量注入 ME 网络。
  */
 public class LongItemBuffer {
+    private volatile long revision;
+
+    public long revision() { return revision; }
+    public synchronized int size() { return storage.size(); }
+
+    /** 目标是本次搜索私有的身份集合，无需复制 NBT 或构造物品堆。 */
+    public synchronized void collectTypes(java.util.Set<Object> types) {
+        if (!storage.isEmpty()) for (ItemVariant key : storage.keySet()) types.add(key.getItem());
+    }
+
+    /** 变体和值均不可变，检查副本只复制映射，不携带原观察者。 */
+    public synchronized LongItemBuffer copy() {
+        LongItemBuffer copy = new LongItemBuffer();
+        copy.storage.putAll(storage);
+        if (reservedKey != null) copy.extract(reservedKey, reserved);
+        return copy;
+    }
 
     /**
      * 实际存储：键是物品变体，值是累计数量。
@@ -27,6 +44,39 @@ public class LongItemBuffer {
      * 可选的观察者。缓冲区从空变非空时会通知它。
      */
     private final IBufferObserver observer;
+
+    // 同一缓冲只允许一个在途转移。预留量仍占用容量，外部回调不能再次取走。
+    private ItemVariant reservedKey;
+    private long reserved;
+
+    synchronized long stored(ItemVariant key) { return storage.getOrDefault(key, 0L); }
+
+    public long transfer(ItemVariant key, long limit, java.util.function.LongUnaryOperator accept) {
+        final long offered;
+        synchronized (this) {
+            if (reservedKey != null || limit <= 0) return 0;
+            offered = Math.min(limit, stored(key));
+            if (offered == 0) return 0;
+            reservedKey = key;
+            reserved = offered;
+            revision++;
+        }
+        long sent = 0;
+        try {
+            long received = accept.applyAsLong(offered);
+            if (received < 0 || received > offered) throw new IllegalStateException("Invalid AE remainder");
+            sent = received;
+            return sent;
+        } finally {
+            synchronized (this) {
+                reservedKey = null;
+                reserved = 0;
+                revision++;
+                if (sent != 0) extract(key, sent);
+            }
+        }
+    }
+
 
     public LongItemBuffer() {
         this(null);
@@ -62,6 +112,7 @@ public class LongItemBuffer {
             // Long 溢出，说明已经到达上限。只接受剩余空间。
             long accepted = Long.MAX_VALUE - current;
             storage.put(variant, Long.MAX_VALUE);
+            if (accepted > 0) changed();
             ItemStack remainder = stack.copy();
             remainder.setCount((int) (count - accepted));
             notifyIfNonEmpty(wasEmpty);
@@ -69,6 +120,8 @@ public class LongItemBuffer {
         }
 
         storage.put(variant, next);
+        changed();
+        if (!wasEmpty && current == 0 && observer != null) observer.onNewVariant();
         notifyIfNonEmpty(wasEmpty);
         return ItemStack.EMPTY;
     }
@@ -80,6 +133,11 @@ public class LongItemBuffer {
         if (wasEmpty && !storage.isEmpty() && observer != null) {
             observer.onBufferNonEmpty();
         }
+    }
+
+    private void changed() {
+        revision++;
+        if (observer != null) observer.onBufferChanged();
     }
 
     /**
@@ -97,21 +155,25 @@ public class LongItemBuffer {
         if (current == null || current <= 0) {
             return 0;
         }
-        long toExtract = Math.min(amount, current);
+        long toExtract = Math.min(amount, getAmount(variant));
+        if (toExtract <= 0) return 0;
         long next = current - toExtract;
         if (next <= 0) {
             storage.remove(variant);
         } else {
             storage.put(variant, next);
         }
+        changed();
         return toExtract;
     }
 
     /**
      * 获取指定变体的当前数量。
      */
+    public synchronized boolean reserved(ItemVariant key) { return key != null && key.equals(reservedKey); }
+
     public synchronized long getAmount(@Nonnull ItemVariant variant) {
-        return storage.getOrDefault(variant, 0L);
+        return stored(variant) - (variant.equals(reservedKey) ? reserved : 0);
     }
 
     /**
@@ -136,7 +198,7 @@ public class LongItemBuffer {
      */
     @Nonnull
     public synchronized Map<ItemVariant, Long> snapshot() {
-        return new HashMap<>(storage);
+        return storage.isEmpty() ? java.util.Collections.emptyMap() : new HashMap<>(storage);
     }
 
     public synchronized boolean isEmpty() {
@@ -144,7 +206,9 @@ public class LongItemBuffer {
     }
 
     public synchronized void clear() {
+        if (!storage.isEmpty()) changed();
         storage.clear();
+        if (reservedKey != null) storage.put(reservedKey, reserved);
     }
 
     /**
@@ -168,7 +232,8 @@ public class LongItemBuffer {
     /**
      * 从 NBT 反序列化。
      */
-    public void readFromNBT(@Nonnull NBTTagCompound compound) {
+    public synchronized void readFromNBT(@Nonnull NBTTagCompound compound) {
+        revision++;
         storage.clear();
         if (!compound.hasKey("Items")) {
             return;

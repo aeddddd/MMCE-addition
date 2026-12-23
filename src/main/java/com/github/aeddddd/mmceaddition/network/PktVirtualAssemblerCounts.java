@@ -16,17 +16,21 @@ import net.minecraftforge.fml.common.network.simpleimpl.MessageContext;
 public class PktVirtualAssemblerCounts implements IMessage {
 
     private int[] counts;
+    private int windowId;
 
     public PktVirtualAssemblerCounts() {
     }
 
-    public PktVirtualAssemblerCounts(int[] counts) {
+    public PktVirtualAssemblerCounts(int windowId, int[] counts) {
+        this.windowId = windowId;
         this.counts = counts;
     }
 
     @Override
     public void fromBytes(ByteBuf buf) {
-        int len = buf.readByte();
+        windowId = buf.readInt();
+        int len = buf.readUnsignedByte();
+        if (len != ContainerVirtualAssembler.BUFFER_VISIBLE) throw new io.netty.handler.codec.DecoderException("装配窗口大小不符");
         counts = new int[len];
         for (int i = 0; i < len; i++) {
             counts[i] = buf.readInt();
@@ -35,6 +39,7 @@ public class PktVirtualAssemblerCounts implements IMessage {
 
     @Override
     public void toBytes(ByteBuf buf) {
+        buf.writeInt(windowId);
         buf.writeByte(counts.length);
         for (int count : counts) {
             buf.writeInt(count);
@@ -52,7 +57,7 @@ public class PktVirtualAssemblerCounts implements IMessage {
                 if (Minecraft.getMinecraft().player.openContainer instanceof ContainerVirtualAssembler) {
                     ContainerVirtualAssembler container =
                             (ContainerVirtualAssembler) Minecraft.getMinecraft().player.openContainer;
-                    container.getBufferView().setClientTrueCounts(message.counts);
+                    if (container.windowId == message.windowId) container.getBufferView().setClientTrueCounts(message.counts);
                 }
             });
             return null;

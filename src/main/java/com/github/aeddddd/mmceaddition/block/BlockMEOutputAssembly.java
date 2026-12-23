@@ -4,7 +4,6 @@ import com.github.aeddddd.mmceaddition.MMCEAddition;
 import com.github.aeddddd.mmceaddition.MMCEAdditionCreativeTab;
 import com.github.aeddddd.mmceaddition.gui.GuiHandler;
 import com.github.aeddddd.mmceaddition.tile.TileMEOutputAssembly;
-import hellfirepvp.modularmachinery.common.block.BlockMachineComponent;
 import net.minecraft.block.material.Material;
 import net.minecraft.block.state.IBlockState;
 import net.minecraft.entity.player.EntityPlayer;
@@ -29,7 +28,7 @@ import javax.annotation.Nullable;
  * 单方块同时充当物品输出总线、流体输出仓与能源仓（输入/输出），
  * 产出经缓冲批量回注 AE 网络；能源经 AE2Enhanced 网络 RF 通道双向流动。
  */
-public class BlockMEOutputAssembly extends BlockMachineComponent {
+public class BlockMEOutputAssembly extends BlockStoredComponent {
 
     public BlockMEOutputAssembly() {
         super(Material.IRON);

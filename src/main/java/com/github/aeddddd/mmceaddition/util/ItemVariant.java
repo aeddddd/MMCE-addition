@@ -24,6 +24,7 @@ public final class ItemVariant {
     private final int metadata;
     @Nullable
     private final NBTTagCompound nbt;
+    private final int hash;
 
     /**
      * 从 ItemStack 构造变体。数量信息会被丢弃。
@@ -40,6 +41,9 @@ public final class ItemVariant {
         this.metadata = metadata;
         // NBT 是可变对象，这里拷贝一份防止外部修改影响 hashCode/equals。
         this.nbt = nbt == null ? null : nbt.copy();
+        // 保持 Objects.hash 的计算顺序。不可变键在配方试算、缓冲读写中反复查表，
+        // 只在构造时遍历一次 NBT，省去每次查询的可变参数数组和装箱。
+        this.hash = 31 * (31 * (31 + item.hashCode()) + metadata) + Objects.hashCode(this.nbt);
     }
 
     @Nonnull
@@ -84,7 +88,7 @@ public final class ItemVariant {
 
     @Override
     public int hashCode() {
-        return Objects.hash(item, metadata, nbt);
+        return hash;
     }
 
     @Override

@@ -18,4 +18,6 @@ public interface IMigratedParallelismHolder {
      * 设置迁移并行度。通常在结构成型/更新事件中写入。
      */
     void mmceaddition$setMigratedParallelism(int value);
+
+    com.github.aeddddd.mmceaddition.virtual.TileVirtualParallelHatch[] mmceaddition$virtualHatches();
 }

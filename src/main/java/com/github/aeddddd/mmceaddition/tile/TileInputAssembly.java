@@ -1,5 +1,6 @@
 package com.github.aeddddd.mmceaddition.tile;
 
+import com.github.aeddddd.mmceaddition.util.FluidVariant;
 import appeng.api.AEApi;
 import appeng.api.networking.IGrid;
 import appeng.api.networking.IGridNode;
@@ -67,11 +68,16 @@ public class TileInputAssembly extends TileColorableMachineComponent
     /**
      * 物品/流体输入缓冲（Long 上限），机器经输入 handler 实时消耗。
      */
-    private final LongItemBuffer itemBuffer = new LongItemBuffer();
-    private final LongFluidBuffer fluidBuffer = new LongFluidBuffer();
+    private final com.github.aeddddd.mmceaddition.util.IBufferObserver changes = com.github.aeddddd.mmceaddition.util.IBufferObserver.input(this);
+    private final LongItemBuffer itemBuffer = new LongItemBuffer(changes);
+    private final LongFluidBuffer fluidBuffer = new LongFluidBuffer(changes);
 
     private final LongInputItemHandler itemHandler = new LongInputItemHandler(itemBuffer);
     private final LongInputFluidHandler fluidHandler = new LongInputFluidHandler(fluidBuffer);
+    private final ProcessingComponent<IItemHandlerModifiable> itemInputComponent =
+            new ProcessingComponent<>(new InputAssemblyItemInputBus(this), itemHandler, null);
+    private final ProcessingComponent<net.minecraftforge.fluids.capability.IFluidHandler> fluidInputComponent =
+            new ProcessingComponent<>(new InputAssemblyFluidInputHatch(this), fluidHandler, null);
 
     /**
      * 向 MMCE 机器提供组件能力。
@@ -82,15 +88,15 @@ public class TileInputAssembly extends TileColorableMachineComponent
     @Nullable
     @Override
     public MachineComponent<?> provideComponent() {
-        return new InputAssemblyItemInputBus(this);
+        return itemInputComponent.getComponent();
     }
 
     public ProcessingComponent<IItemHandlerModifiable> createItemInputProcessingComponent() {
-        return new ProcessingComponent<>(new InputAssemblyItemInputBus(this), itemHandler, null);
+        return itemInputComponent;
     }
 
     public ProcessingComponent<net.minecraftforge.fluids.capability.IFluidHandler> createFluidInputProcessingComponent() {
-        return new ProcessingComponent<>(new InputAssemblyFluidInputHatch(this), fluidHandler, null);
+        return fluidInputComponent;
     }
 
     public LongItemBuffer getItemBuffer() {
@@ -111,12 +117,20 @@ public class TileInputAssembly extends TileColorableMachineComponent
         return fluidBuffer;
     }
 
-    /**
-     * GUI 直写缓冲后重建槽位→变体映射，否则机器看不到新存入的物品。
-     */
+    /** 使用同一套槽位映射，避免自动化与玩家存取相互覆盖。 */
     @Override
-    public void onViewBufferModified() {
-        itemHandler.syncWithBuffer();
+    public net.minecraft.item.ItemStack insertViewItem(net.minecraft.item.ItemStack stack) {
+        return itemHandler.insertItem(0, stack, false);
+    }
+
+    @Override
+    public long extractViewItem(ItemVariant variant, int count) {
+        return itemHandler.extract(variant, count);
+    }
+
+    public void clearInputs() {
+        itemHandler.clear();
+        fluidBuffer.clear();
     }
 
     public long getBufferedItemAmount() {
@@ -136,9 +150,7 @@ public class TileInputAssembly extends TileColorableMachineComponent
      */
     @Nonnull
     public net.minecraft.item.ItemStack insertItemToBuffer(@Nonnull net.minecraft.item.ItemStack stack) {
-        net.minecraft.item.ItemStack remainder = itemBuffer.insert(stack);
-        itemHandler.syncWithBuffer();
-        return remainder;
+        return insertViewItem(stack);
     }
 
     /**
@@ -195,19 +207,13 @@ public class TileInputAssembly extends TileColorableMachineComponent
                 continue;
             }
             IActionSource source = new MachineSource(entry.getValue());
-            if (!itemBuffer.isEmpty()) {
-                itemsReturned += injectItems(storage.getInventory(ITEM_CHANNEL), energy, source);
-            }
-            if (!fluidBuffer.isEmpty()) {
-                fluidsReturned += injectFluids(storage.getInventory(FLUID_CHANNEL), energy, source);
-            }
+            if (!itemBuffer.isEmpty()) itemsReturned = addReturned(itemsReturned, injectItems(storage.getInventory(ITEM_CHANNEL), energy, source));
+            if (!fluidBuffer.isEmpty()) fluidsReturned = addReturned(fluidsReturned, injectFluids(storage.getInventory(FLUID_CHANNEL), energy, source));
             if (itemBuffer.isEmpty() && fluidBuffer.isEmpty()) {
                 break;
             }
         }
         if (itemsReturned > 0 || fluidsReturned > 0) {
-            // 缓冲被直写后重建槽位→变体映射并标脏保存
-            onViewBufferModified();
             markDirty();
         }
         return new long[]{itemsReturned, fluidsReturned};
@@ -245,6 +251,7 @@ public class TileInputAssembly extends TileColorableMachineComponent
      * 把物品缓冲注入指定网格，返回实际注入数量。逻辑与 MEAsyncOutputManager 一致。
      */
     private long injectItems(IMEMonitor<IAEItemStack> monitor, IEnergySource energy, IActionSource source) {
+        if (monitor == null) return 0;
         long total = 0;
         for (Map.Entry<ItemVariant, Long> entry : itemBuffer.snapshot().entrySet()) {
             ItemVariant variant = entry.getKey();
@@ -254,16 +261,13 @@ public class TileInputAssembly extends TileColorableMachineComponent
             }
             IAEItemStack toInsert = AEItemStack.fromItemStack(variant.toSingleStack());
             if (toInsert == null) {
-                itemBuffer.extract(variant, amount);
                 continue;
             }
-            toInsert.setStackSize(amount);
-            IAEItemStack leftover = Platform.poweredInsert(energy, monitor, toInsert, source);
-            long inserted = amount - (leftover == null ? 0 : leftover.getStackSize());
-            if (inserted > 0) {
-                itemBuffer.extract(variant, inserted);
-                total += inserted;
-            }
+            total = addReturned(total, itemHandler.transfer(variant, amount, offered -> {
+                toInsert.setStackSize(offered);
+                IAEItemStack leftover = Platform.poweredInsert(energy, monitor, toInsert, source);
+                return offered - (leftover == null ? 0 : leftover.getStackSize());
+            }));
         }
         return total;
     }
@@ -272,25 +276,23 @@ public class TileInputAssembly extends TileColorableMachineComponent
      * 把流体缓冲注入指定网格，返回实际注入 mB 数。逻辑与 MEAsyncOutputManager 一致。
      */
     private long injectFluids(IMEMonitor<IAEFluidStack> monitor, IEnergySource energy, IActionSource source) {
+        if (monitor == null) return 0;
         long total = 0;
-        for (Map.Entry<Fluid, Long> entry : fluidBuffer.snapshot().entrySet()) {
-            Fluid fluid = entry.getKey();
+        for (Map.Entry<FluidVariant, Long> entry : fluidBuffer.variants().entrySet()) {
+            FluidVariant fluid = entry.getKey();
             long amount = entry.getValue();
             if (amount <= 0) {
                 continue;
             }
-            IAEFluidStack toInsert = AEFluidStack.fromFluidStack(new FluidStack(fluid, 1));
+            IAEFluidStack toInsert = AEFluidStack.fromFluidStack(fluid.stack(1));
             if (toInsert == null) {
-                fluidBuffer.extract(fluid, amount);
                 continue;
             }
-            toInsert.setStackSize(amount);
-            IAEFluidStack leftover = Platform.poweredInsert(energy, monitor, toInsert, source);
-            long inserted = amount - (leftover == null ? 0 : leftover.getStackSize());
-            if (inserted > 0) {
-                fluidBuffer.extract(fluid, inserted);
-                total += inserted;
-            }
+            total = addReturned(total, fluidBuffer.transfer(fluid, amount, offered -> {
+                toInsert.setStackSize(offered);
+                IAEFluidStack leftover = Platform.poweredInsert(energy, monitor, toInsert, source);
+                return offered - (leftover == null ? 0 : leftover.getStackSize());
+            }));
         }
         return total;
     }
@@ -405,5 +407,9 @@ public class TileInputAssembly extends TileColorableMachineComponent
         public TileInputAssembly getAssembly() {
             return assembly;
         }
+    }
+
+    private static long addReturned(long a, long b) {
+        return a > Long.MAX_VALUE - b ? Long.MAX_VALUE : a + b;
     }
 }

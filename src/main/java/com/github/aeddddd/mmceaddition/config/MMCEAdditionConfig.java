@@ -98,10 +98,49 @@ public class MMCEAdditionConfig {
      * 值越大，单 tick 处理上限越高；设为 0 表示不限制。
      */
     @Config.Name("max_tiles_per_tick")
-    @Config.Comment("每 tick 批量注入最多处理的异步仓室数量。0 表示不限制。若产出延迟严重可适当调高。默认 2000，最小 0，最大 100000。")
+    @Config.Comment("每个注入周期每类异步仓室的处理上限。0 表示不限制。若产出延迟严重可适当调高。默认 2000，最小 0，最大 100000。")
     @Config.RangeInt(min = 0, max = 100000)
     @Config.LangKey("config.mmceaddition.max_tiles_per_tick")
     public static int maxTilesPerTick = 2000;
+
+    @Config.Name("output_retry_max_ticks")
+    @Config.Comment("ME 仓室连续完全拒收时的最大重试间隔（tick），按注入周期向下取整。0 关闭退避；部分接收或新增种类恢复正常调度。")
+    @Config.RangeInt(min = 0, max = 1200)
+    @Config.LangKey("config.mmceaddition.output_retry_max_ticks")
+    public static int outputRetryMaxTicks = 40;
+
+    @Config.Name("enable_me_input_manager")
+    @Config.Comment("集中调度 ME 物品和流体输入；关闭后恢复 MMCE 原生调度。")
+    public static boolean enableMEInputManager = true;
+
+    @Config.Name("input_budget")
+    @Config.RangeInt(min = 1, max = 100000)
+    public static int inputBudget = 200;
+
+    @Config.Name("input_retry_max_ticks")
+    @Config.RangeInt(min = 10, max = 1200)
+    @Config.Comment("无进展时最大重试间隔；10 关闭退避。")
+    public static int inputRetryMaxTicks = 80;
+
+    @Config.Name("stagger_structure_checks")
+    @Config.Comment("按控制器位置错开 MMCE 周期性结构检查，保留首次检查及方块变化触发的检查。")
+    @Config.LangKey("config.mmceaddition.stagger_structure_checks")
+    public static boolean staggerStructureChecks = true;
+
+    @Config.Name("enable_recipe_input_index")
+    @Config.Comment("使用必需输入索引缩小普通配方搜索范围。动态事件、特殊需求和无法识别的输入组件保留原搜索。")
+    @Config.LangKey("config.mmceaddition.enable_recipe_input_index")
+    public static boolean enableRecipeInputIndex = true;
+
+    @Config.Name("enable_pattern_routing")
+    @Config.Comment("单总成按有料样板轮转试算静态配方。脚本检查、多总成和分组模式沿用普通搜索。")
+    public static boolean enablePatternRouting = true;
+
+    @Config.Name("idle_search_retries")
+    @Config.Comment("普通控制器确认缺少所有配方的必需输入后，最多跳过几次定时全量搜索。每次到期仍检查材料，0 关闭休眠。")
+    @Config.RangeInt(min = 0, max = 20)
+    @Config.LangKey("config.mmceaddition.idle_search_retries")
+    public static int idleSearchRetries = 3;
 
     /**
      * 是否输出 ME 样板总成调试日志。
@@ -306,6 +345,12 @@ public class MMCEAdditionConfig {
     @Config.LangKey("config.mmceaddition.debug_hatch_admin")
     public static boolean debugHatchAdmin = false;
 
+    @Config.Name("hatch_admin_permission_level")
+    @Config.RangeInt(min = 0, max = 4)
+    @Config.Comment("专用服务器上使用全维度仓室管理工具所需的权限等级。默认 2；0 允许所有持有工具者。单人存档不受影响。")
+    @Config.LangKey("config.mmceaddition.hatch_admin_permission_level")
+    public static int hatchAdminPermissionLevel = 2;
+
     /**
      * 配置变更事件处理器。
      * <p>
@@ -318,6 +363,7 @@ public class MMCEAdditionConfig {
     public static void onConfigChanged(ConfigChangedEvent.OnConfigChangedEvent event) {
         if (MMCEAddition.MODID.equals(event.getModID())) {
             ConfigManager.sync(MMCEAddition.MODID, Config.Type.INSTANCE);
+            com.github.aeddddd.mmceaddition.virtual.MachineMaterialAnalyzer.invalidateAll();
         }
     }
 }

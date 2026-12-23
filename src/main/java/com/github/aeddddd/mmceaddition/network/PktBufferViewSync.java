@@ -1,5 +1,6 @@
 package com.github.aeddddd.mmceaddition.network;
 
+import com.github.aeddddd.mmceaddition.util.FluidVariant;
 import com.github.aeddddd.mmceaddition.gui.ContainerBufferView;
 import io.netty.buffer.ByteBuf;
 import net.minecraft.client.Minecraft;
@@ -23,6 +24,8 @@ import java.util.List;
 public class PktBufferViewSync implements IMessage {
 
     private int scrollOffset;
+    private int windowId;
+    private long revision;
     private int totalEntries;
     private long energy;
     private List<ContainerBufferView.Entry> entries;
@@ -30,8 +33,10 @@ public class PktBufferViewSync implements IMessage {
     public PktBufferViewSync() {
     }
 
-    public PktBufferViewSync(int scrollOffset, int totalEntries, long energy,
-                             List<ContainerBufferView.Entry> entries) {
+    public PktBufferViewSync(int windowId, long revision, int scrollOffset, int totalEntries, long energy,
+                              List<ContainerBufferView.Entry> entries) {
+        this.windowId = windowId;
+        this.revision = revision;
         this.scrollOffset = scrollOffset;
         this.totalEntries = totalEntries;
         this.energy = energy;
@@ -40,10 +45,13 @@ public class PktBufferViewSync implements IMessage {
 
     @Override
     public void fromBytes(ByteBuf buf) {
+        windowId = buf.readInt();
+        revision = buf.readLong();
         scrollOffset = buf.readInt();
         totalEntries = buf.readInt();
         energy = buf.readLong();
-        int count = buf.readByte();
+        int count = buf.readUnsignedByte();
+        if (count > ContainerBufferView.VISIBLE) throw new io.netty.handler.codec.DecoderException("缓冲窗口条目过多");
         entries = new ArrayList<>(count);
         for (int i = 0; i < count; i++) {
             int type = buf.readByte();
@@ -53,15 +61,18 @@ public class PktBufferViewSync implements IMessage {
                 entries.add(ContainerBufferView.Entry.clientItem(stack, amount));
             } else {
                 String name = ByteBufUtils.readUTF8String(buf);
+                net.minecraft.nbt.NBTTagCompound tag = ByteBufUtils.readTag(buf);
                 long amount = buf.readLong();
                 Fluid fluid = FluidRegistry.getFluid(name);
-                entries.add(fluid == null ? null : ContainerBufferView.Entry.clientFluid(fluid, amount));
+                entries.add(fluid == null ? null : ContainerBufferView.Entry.fluid(new FluidVariant(fluid, tag), amount));
             }
         }
     }
 
     @Override
     public void toBytes(ByteBuf buf) {
+        buf.writeInt(windowId);
+        buf.writeLong(revision);
         buf.writeInt(scrollOffset);
         buf.writeInt(totalEntries);
         buf.writeLong(energy);
@@ -72,6 +83,7 @@ public class PktBufferViewSync implements IMessage {
                 ByteBufUtils.writeItemStack(buf, entry.stack);
             } else {
                 ByteBufUtils.writeUTF8String(buf, entry.fluid.getName());
+                ByteBufUtils.writeTag(buf, entry.variant.stack(1).tag);
             }
             buf.writeLong(entry.amount);
         }
@@ -88,7 +100,8 @@ public class PktBufferViewSync implements IMessage {
                 if (Minecraft.getMinecraft().player.openContainer instanceof ContainerBufferView) {
                     ContainerBufferView container =
                             (ContainerBufferView) Minecraft.getMinecraft().player.openContainer;
-                    container.setClientWindow(message.scrollOffset, message.totalEntries,
+                    if (container.windowId != message.windowId) return;
+                    container.setClientWindow(message.revision, message.scrollOffset, message.totalEntries,
                             message.energy, message.entries);
                 }
             });

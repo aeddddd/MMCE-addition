@@ -16,23 +16,27 @@ public class PktVirtualAssemblerScroll implements IMessage {
 
     private BlockPos pos;
     private int offset;
+    private int windowId;
 
     public PktVirtualAssemblerScroll() {
     }
 
-    public PktVirtualAssemblerScroll(BlockPos pos, int offset) {
+    public PktVirtualAssemblerScroll(BlockPos pos, int windowId, int offset) {
+        this.windowId = windowId;
         this.pos = pos;
         this.offset = offset;
     }
 
     @Override
     public void fromBytes(ByteBuf buf) {
+        windowId = buf.readInt();
         pos = new BlockPos(buf.readInt(), buf.readInt(), buf.readInt());
         offset = buf.readInt();
     }
 
     @Override
     public void toBytes(ByteBuf buf) {
+        buf.writeInt(windowId);
         buf.writeInt(pos.getX());
         buf.writeInt(pos.getY());
         buf.writeInt(pos.getZ());
@@ -49,7 +53,7 @@ public class PktVirtualAssemblerScroll implements IMessage {
                     return;
                 }
                 ContainerVirtualAssembler container = (ContainerVirtualAssembler) player.openContainer;
-                if (!container.getOwner().getPos().equals(message.pos)) {
+                if (container.windowId != message.windowId || !container.getOwner().getPos().equals(message.pos) || !container.canInteractWith(player)) {
                     return;
                 }
                 TileEntity tile = player.world.getTileEntity(message.pos);

@@ -1,5 +1,6 @@
 package com.github.aeddddd.mmceaddition.network;
 
+import com.github.aeddddd.mmceaddition.util.FluidVariant;
 import com.github.aeddddd.mmceaddition.gui.ContainerMEPatternAssembly;
 import io.netty.buffer.ByteBuf;
 import net.minecraft.client.Minecraft;
@@ -22,15 +23,25 @@ import java.util.List;
 public class PktMEPatternAssemblyFluidBuffers implements IMessage {
 
     private String[] inputNames;
+    private int windowId;
     private long[] inputAmounts;
     private String[] outputNames;
     private long[] outputAmounts;
 
+    private net.minecraft.nbt.NBTTagCompound[] inputTags, outputTags;
+
+    public PktMEPatternAssemblyFluidBuffers withTags(net.minecraft.nbt.NBTTagCompound[] in, net.minecraft.nbt.NBTTagCompound[] out) {
+        inputTags = in;
+        outputTags = out;
+        return this;
+    }
+
     public PktMEPatternAssemblyFluidBuffers() {
     }
 
-    public PktMEPatternAssemblyFluidBuffers(String[] inputNames, long[] inputAmounts,
+    public PktMEPatternAssemblyFluidBuffers(int windowId, String[] inputNames, long[] inputAmounts,
                                             String[] outputNames, long[] outputAmounts) {
+        this.windowId = windowId;
         this.inputNames = inputNames;
         this.inputAmounts = inputAmounts;
         this.outputNames = outputNames;
@@ -39,31 +50,39 @@ public class PktMEPatternAssemblyFluidBuffers implements IMessage {
 
     @Override
     public void fromBytes(ByteBuf buf) {
-        inputNames = new String[buf.readByte()];
+        windowId = buf.readInt();
+        inputNames = new String[buf.readUnsignedShort()];
+        inputTags = new net.minecraft.nbt.NBTTagCompound[inputNames.length];
         inputAmounts = new long[inputNames.length];
         for (int i = 0; i < inputNames.length; i++) {
             inputNames[i] = ByteBufUtils.readUTF8String(buf);
             inputAmounts[i] = buf.readLong();
+            inputTags[i] = ByteBufUtils.readTag(buf);
         }
-        outputNames = new String[buf.readByte()];
+        outputNames = new String[buf.readUnsignedShort()];
+        outputTags = new net.minecraft.nbt.NBTTagCompound[outputNames.length];
         outputAmounts = new long[outputNames.length];
         for (int i = 0; i < outputNames.length; i++) {
             outputNames[i] = ByteBufUtils.readUTF8String(buf);
             outputAmounts[i] = buf.readLong();
+            outputTags[i] = ByteBufUtils.readTag(buf);
         }
     }
 
     @Override
     public void toBytes(ByteBuf buf) {
-        buf.writeByte(inputNames.length);
+        buf.writeInt(windowId);
+        buf.writeShort(inputNames.length);
         for (int i = 0; i < inputNames.length; i++) {
             ByteBufUtils.writeUTF8String(buf, inputNames[i]);
             buf.writeLong(inputAmounts[i]);
+            ByteBufUtils.writeTag(buf, inputTags == null ? null : inputTags[i]);
         }
-        buf.writeByte(outputNames.length);
+        buf.writeShort(outputNames.length);
         for (int i = 0; i < outputNames.length; i++) {
             ByteBufUtils.writeUTF8String(buf, outputNames[i]);
             buf.writeLong(outputAmounts[i]);
+            ByteBufUtils.writeTag(buf, outputTags == null ? null : outputTags[i]);
         }
     }
 
@@ -78,20 +97,21 @@ public class PktMEPatternAssemblyFluidBuffers implements IMessage {
                 if (Minecraft.getMinecraft().player.openContainer instanceof ContainerMEPatternAssembly) {
                     ContainerMEPatternAssembly container =
                             (ContainerMEPatternAssembly) Minecraft.getMinecraft().player.openContainer;
+                    if (container.windowId != message.windowId) return;
                     container.setClientFluids(
-                            toEntries(message.inputNames, message.inputAmounts),
-                            toEntries(message.outputNames, message.outputAmounts));
+                            toEntries(message.inputNames, message.inputAmounts, message.inputTags),
+                            toEntries(message.outputNames, message.outputAmounts, message.outputTags));
                 }
             });
             return null;
         }
 
-        private static List<ContainerMEPatternAssembly.FluidBufferEntry> toEntries(String[] names, long[] amounts) {
+        private static List<ContainerMEPatternAssembly.FluidBufferEntry> toEntries(String[] names, long[] amounts, net.minecraft.nbt.NBTTagCompound[] tags) {
             List<ContainerMEPatternAssembly.FluidBufferEntry> list = new ArrayList<>(names.length);
             for (int i = 0; i < names.length; i++) {
                 Fluid fluid = FluidRegistry.getFluid(names[i]);
                 if (fluid != null && amounts[i] > 0) {
-                    list.add(new ContainerMEPatternAssembly.FluidBufferEntry(fluid, amounts[i]));
+                    list.add(new ContainerMEPatternAssembly.FluidBufferEntry(new FluidVariant(fluid, tags[i]), amounts[i]));
                 }
             }
             return list;

@@ -45,7 +45,7 @@ import javax.annotation.Nullable;
  * </ul>
  */
 public class TileMEAsyncItemOutputBus extends TileColorableMachineComponent
-        implements MachineComponentTile, IActionHost, IGridProxyable, IBufferObserver, IBufferViewProvider {
+        implements com.github.aeddddd.mmceaddition.util.IAutoIOControllable, MachineComponentTile, IActionHost, IGridProxyable, IBufferObserver, IBufferViewProvider {
 
     /**
      * 物品缓冲区。支持 Long 数量上限，可以累积远超普通槽位的产出。
@@ -152,6 +152,7 @@ public class TileMEAsyncItemOutputBus extends TileColorableMachineComponent
 
     @Override
     public void gridChanged() {
+        if (itemBuffer != null && !itemBuffer.isEmpty()) onBufferNonEmpty();
     }
 
     @Nonnull
@@ -276,9 +277,19 @@ public class TileMEAsyncItemOutputBus extends TileColorableMachineComponent
      * <p>
      * 注意：此时 world 字段可能尚未赋值，因此不能调用 world.isRemote。
      */
+    private volatile boolean autoIO = true;
+
+    @Override public boolean mmceaddition$isAutoIOEnabled() { return autoIO; }
+
+    @Override public void mmceaddition$setAutoIOEnabled(boolean enabled) {
+        autoIO = enabled;
+        if (enabled) MEAsyncOutputManager.INSTANCE.markDirty(this);
+    }
+
     @Override
     public void readCustomNBT(NBTTagCompound compound) {
         super.readCustomNBT(compound);
+        autoIO = !compound.hasKey("mmceAutoIO") || compound.getBoolean("mmceAutoIO");
         try {
             proxy.readFromNBT(compound);
         } catch (IllegalStateException e) {
@@ -295,6 +306,7 @@ public class TileMEAsyncItemOutputBus extends TileColorableMachineComponent
     @Override
     public void writeCustomNBT(NBTTagCompound compound) {
         super.writeCustomNBT(compound);
+        compound.setBoolean("mmceAutoIO", autoIO);
         proxy.writeToNBT(compound);
         NBTTagCompound bufferTag = new NBTTagCompound();
         itemBuffer.writeToNBT(bufferTag);
@@ -306,6 +318,7 @@ public class TileMEAsyncItemOutputBus extends TileColorableMachineComponent
      */
     public void writeBufferToNBT(NBTTagCompound compound) {
         itemBuffer.writeToNBT(compound);
+        if (!autoIO) compound.setBoolean("mmceAutoIO", false);
     }
 
     /**
@@ -313,6 +326,9 @@ public class TileMEAsyncItemOutputBus extends TileColorableMachineComponent
      */
     public void readBufferFromNBT(NBTTagCompound compound) {
         itemBuffer.readFromNBT(compound);
+        autoIO = !compound.hasKey("mmceAutoIO") || compound.getBoolean("mmceAutoIO");
+        if (autoIO) MEAsyncOutputManager.INSTANCE.markDirty(this);
+        markDirty();
     }
 
     /**
@@ -320,6 +336,9 @@ public class TileMEAsyncItemOutputBus extends TileColorableMachineComponent
      * <p>
      * 当 LongItemBuffer 从空变为非空时调用，把本 TileEntity 标记为“待处理”。
      */
+    @Override public void onBufferChanged() { IBufferObserver.requestSave(this); }
+    @Override public void onNewVariant() { onBufferNonEmpty(); }
+
     @Override
     public void onBufferNonEmpty() {
         if (world != null && !world.isRemote) {

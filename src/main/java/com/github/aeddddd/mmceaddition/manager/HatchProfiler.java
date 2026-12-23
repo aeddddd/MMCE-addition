@@ -3,7 +3,7 @@ package com.github.aeddddd.mmceaddition.manager;
 import net.minecraft.tileentity.TileEntity;
 
 import java.util.Arrays;
-import java.util.IdentityHashMap;
+import java.util.WeakHashMap;
 
 /**
  * 仓室 tick 性能采样器。
@@ -69,7 +69,7 @@ public enum HatchProfiler {
     private volatile boolean enabled = false;
 
     /** 每个 TileEntity 的累计统计（仅主线程读写）。 */
-    private final IdentityHashMap<TileEntity, Stat> stats = new IdentityHashMap<>();
+    private final WeakHashMap<TileEntity, Stat> stats = new WeakHashMap<>();
 
     /** 各插桩点自开启以来的累计耗时（纳秒），下标同 {@code POINT_*}。 */
     private final long[] pointNanos = new long[POINT_COUNT];
@@ -107,14 +107,16 @@ public enum HatchProfiler {
      */
     public void setEnabled(boolean enabled) {
         this.enabled = enabled;
-        if (enabled) {
-            stats.clear();
-            Arrays.fill(pointNanos, 0L);
-            Arrays.fill(pointCalls, 0L);
-            secondNanos = 0;
-            secondCalls = 0;
-            secondStartMs = System.currentTimeMillis();
-        }
+        stats.clear();
+        Arrays.fill(TICK_START, NOT_TIMING);
+        Arrays.fill(historySecondNanos, 0L);
+        Arrays.fill(historySecondCalls, 0);
+        historyIndex = 0;
+        Arrays.fill(pointNanos, 0L);
+        Arrays.fill(pointCalls, 0L);
+        secondNanos = 0;
+        secondCalls = 0;
+        secondStartMs = System.currentTimeMillis();
     }
 
     /**
@@ -190,7 +192,7 @@ public enum HatchProfiler {
      * @param nanos 本次 tick 耗时（纳秒）
      */
     public void record(TileEntity te, long nanos) {
-        if (!enabled || te == null) {
+        if (!enabled || te == null || (te.getWorld() != null && te.getWorld().isRemote)) {
             return;
         }
         Stat stat = stats.get(te);
@@ -202,21 +204,25 @@ public enum HatchProfiler {
         stat.calls++;
         secondNanos += nanos;
         secondCalls++;
-        flushSecondIfNeeded();
     }
 
     /** 每秒把当前秒累计写入环形历史。 */
-    private void flushSecondIfNeeded() {
+    public void onServerTick() {
+        if (!enabled) return;
         long now = System.currentTimeMillis();
         if (now - secondStartMs < 1000) {
             return;
         }
-        historySecondNanos[historyIndex] = secondNanos;
-        historySecondCalls[historyIndex] = secondCalls;
-        historyIndex = (historyIndex + 1) % HISTORY;
-        secondNanos = 0;
-        secondCalls = 0;
-        secondStartMs = now;
+        long seconds = (now - secondStartMs) / 1000;
+        secondStartMs += seconds * 1000;
+        for (int i = 0; i < Math.min(seconds, HISTORY + 1); i++) {
+            historySecondNanos[historyIndex] = secondNanos;
+            historySecondCalls[historyIndex] = secondCalls;
+            historyIndex = (historyIndex + 1) % HISTORY;
+            secondNanos = 0;
+            secondCalls = 0;
+        }
+        cleanInvalid();
     }
 
     /** 每秒 tick 总耗时历史（纳秒，按时间先后排序，供曲线绘制）。 */

@@ -16,23 +16,27 @@ public class PktBufferViewScroll implements IMessage {
 
     private BlockPos pos;
     private int offset;
+    private int windowId;
 
     public PktBufferViewScroll() {
     }
 
-    public PktBufferViewScroll(BlockPos pos, int offset) {
+    public PktBufferViewScroll(BlockPos pos, int windowId, int offset) {
+        this.windowId = windowId;
         this.pos = pos;
         this.offset = offset;
     }
 
     @Override
     public void fromBytes(ByteBuf buf) {
+        windowId = buf.readInt();
         pos = BlockPos.fromLong(buf.readLong());
         offset = buf.readInt();
     }
 
     @Override
     public void toBytes(ByteBuf buf) {
+        buf.writeInt(windowId);
         buf.writeLong(pos.toLong());
         buf.writeInt(offset);
     }
@@ -48,7 +52,7 @@ public class PktBufferViewScroll implements IMessage {
                 }
                 ContainerBufferView container = (ContainerBufferView) player.openContainer;
                 // 校验发送者确实打开了该方块的 GUI
-                if (!container.getPos().equals(message.pos)) {
+                if (container.windowId != message.windowId || !container.getPos().equals(message.pos) || !container.canInteractWith(player)) {
                     return;
                 }
                 container.handleScroll(message.offset);

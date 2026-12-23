@@ -1,7 +1,8 @@
 # MMCE Addition
 
 一个面向 Minecraft 1.12.2 的 ModularMachinery Community Edition（MMCE）附属模组，
-为 AE2 Unofficial Extended Life（AE2UEL）提供**异步 ME 输出总成**。
+为 AE2 Unofficial Extended Life（AE2UEL）提供**异步 ME 输出总成和一系列实用仓室**。
+
 
 ## 功能
 
@@ -12,9 +13,21 @@ fluid output warehouse, and it is allowed to replace any output warehouse as the
 These two warehouses are designed to provide better performance in the integration package 
 of very many MMCE multi-party blocks
 
-修改了类似MBC的土味并行机制, 现在会自动识别并且修改为真并行.
+修改了类似MBC的土味并行机制, 现在会自动识别并且修改为真并行(允许配置判别).
 
 虚拟并行仓: 你是否已经厌倦了反反复复的堆量? 而并行仓要么不存在, 要么造价高昂. 现在你可以使用虚拟并行仓来避免这个问题. 虚拟并行仓提供了一个额外的并行乘区, 你可以把一个多方块完整的全部材料打包为一个机器数据, 放入虚拟并行仓会为其提供(原本并行)*(1+N)的并行.N 为匹配机器数据数量大小.
+
+### 多方块与仓室调度（MMCE CE 2.3.2）
+
+| 配置 | 默认值 | 行为                                                             |
+| --- | ---: |----------------------------------------------------------------|
+| `stagger_structure_checks` | `true` | 按控制器坐标错开定时结构检查。保留 MMCE 的检查周期、首次成型和区域变化检测。                      |
+| `enable_recipe_input_index` | `true` | 普通机器和工厂优先匹配有对应输入类型的候选,关闭时一并关闭缺料休眠。                             |
+| `idle_search_retries` | `3` | 控制器确认所有配方均缺少后, 最多连续跳过三次之后的定时全量搜索匹配. 设 `0` 可关闭.                 |
+| `output_retry_max_ticks` | `40` | ME 仓室完全拒收时按 1、2、4、8… 个注入周期重试，上限按完整周期向下取整，至少一个周期。设 `0` 恢复每周期重试。 |
+
+
+
 ## 依赖
 
 - Minecraft 1.12.2

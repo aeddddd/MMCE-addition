@@ -12,6 +12,15 @@ import javax.annotation.Nullable;
  * 暴露内部的 Long 物品/流体缓冲区（无对应缓冲时返回 null）。
  */
 public interface IBufferViewProvider {
+    default net.minecraft.item.ItemStack insertViewItem(net.minecraft.item.ItemStack stack) {
+        LongItemBuffer buffer = getViewItemBuffer();
+        return buffer == null ? stack : buffer.insert(stack);
+    }
+
+    default long extractViewItem(com.github.aeddddd.mmceaddition.util.ItemVariant variant, int count) {
+        LongItemBuffer buffer = getViewItemBuffer();
+        return buffer == null ? 0 : buffer.extract(variant, count);
+    }
 
     /**
      * @return 物品缓冲区；无物品缓冲时返回 null

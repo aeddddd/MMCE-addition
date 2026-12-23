@@ -62,7 +62,7 @@ public class SelectedSlotBufferHandler implements IItemHandlerModifiable {
         if (buffer == null) {
             return 0;
         }
-        Map.Entry<ItemVariant, Long> entry = getEntry(buffer, variantIndex(slot));
+        Map.Entry<ItemVariant, Long> entry = entryFor(slot, buffer);
         return entry == null ? 0 : entry.getValue();
     }
 
@@ -94,7 +94,7 @@ public class SelectedSlotBufferHandler implements IItemHandlerModifiable {
         if (buffer == null) {
             return ItemStack.EMPTY;
         }
-        Map.Entry<ItemVariant, Long> entry = getEntry(buffer, variantIndex(slot));
+        Map.Entry<ItemVariant, Long> entry = entryFor(slot, buffer);
         if (entry == null) {
             return ItemStack.EMPTY;
         }
@@ -120,26 +120,13 @@ public class SelectedSlotBufferHandler implements IItemHandlerModifiable {
         if (slot < 0 || slot >= TOTAL_SLOTS || amount <= 0) {
             return ItemStack.EMPTY;
         }
-        if (isClient()) {
-            // 客户端点击预测：基于本地缓存模拟取出，服务端随后会推送权威数据纠正。
-            ItemStack cached = clientCache[slot];
-            if (cached.isEmpty()) {
-                return ItemStack.EMPTY;
-            }
-            int toExtract = Math.min(amount, cached.getCount());
-            ItemStack result = cached.copy();
-            result.setCount(toExtract);
-            if (!simulate) {
-                cached.shrink(toExtract);
-            }
-            return result;
-        }
+        if (isClient()) return ItemStack.EMPTY;
 
         LongItemBuffer buffer = getBuffer(slot < SLOTS_PER_BUFFER);
         if (buffer == null) {
             return ItemStack.EMPTY;
         }
-        Map.Entry<ItemVariant, Long> entry = getEntry(buffer, variantIndex(slot));
+        Map.Entry<ItemVariant, Long> entry = entryFor(slot, buffer);
         if (entry == null) {
             return ItemStack.EMPTY;
         }
@@ -149,13 +136,15 @@ public class SelectedSlotBufferHandler implements IItemHandlerModifiable {
         if (toExtract <= 0) {
             return ItemStack.EMPTY;
         }
-        ItemStack result = prototype.copy();
-        result.setCount(toExtract);
         if (!simulate) {
-            buffer.extract(variant, toExtract);
+            toExtract = (int) (slot < SLOTS_PER_BUFFER
+                    ? selected().getInputItemHandler().extract(variant, toExtract)
+                    : buffer.extract(variant, toExtract));
+            if (toExtract <= 0) return ItemStack.EMPTY;
             container.getOwner().markDirty();
         }
-        return result;
+        prototype.setCount(toExtract);
+        return prototype;
     }
 
     /**
@@ -163,14 +152,22 @@ public class SelectedSlotBufferHandler implements IItemHandlerModifiable {
      * 服务端写真实 Long 缓冲；客户端无需处理，缓存会由同步纠正。
      */
     public void returnToBuffer(int slot, @Nonnull ItemStack stack) {
-        if (isClient() || stack.isEmpty() || slot < 0 || slot >= TOTAL_SLOTS) {
+        if (stack.isEmpty() || slot < 0 || slot >= TOTAL_SLOTS) {
             return;
         }
+        if (isClient()) return;
         LongItemBuffer buffer = getBuffer(slot < SLOTS_PER_BUFFER);
         if (buffer == null) {
             return;
         }
-        buffer.insert(stack);
+        ItemStack remainder = slot < SLOTS_PER_BUFFER
+                ? selected().getInputItemHandler().insertItem(0, stack, false) : buffer.insert(stack);
+        if (!remainder.isEmpty()) {
+            // 并发写入占满了空位，将余量交给调用者处理。
+            stack.setCount(remainder.getCount());
+        } else {
+            stack.setCount(0);
+        }
         container.getOwner().markDirty();
     }
 
@@ -212,30 +209,50 @@ public class SelectedSlotBufferHandler implements IItemHandlerModifiable {
         return input ? slot.getInputItemBuffer() : slot.getOutputItemBuffer();
     }
 
-    /**
-     * 按稳定的排序规则取缓冲中的第 index 个变体。
-     * 排序保证服务端多次计算（以及连续同步）时槽位与变体的映射稳定。
-     */
-    private Map.Entry<ItemVariant, Long> getEntry(LongItemBuffer buffer, int index) {
-        List<Map.Entry<ItemVariant, Long>> entries = new ArrayList<>(buffer.snapshot().entrySet());
-        if (index >= entries.size()) {
-            return null;
+    private PatternAssemblySlot selected() {
+        return container.getOwner().getSlots()[container.getSelectedSlot()];
+    }
+
+    private final View input = new View(), output = new View();
+
+    /** 同一次同步的图标和长数量使用同一个快照。点击仍按上一次展示的变体扣账。 */
+    void refresh() {
+        input.refresh(selected().getInputItemBuffer());
+        output.refresh(selected().getOutputItemBuffer());
+    }
+
+    private Map.Entry<ItemVariant, Long> entryFor(int slot, LongItemBuffer buffer) {
+        View view = slot < SLOTS_PER_BUFFER ? input : output;
+        if (view.buffer != buffer) view.refresh(buffer);
+        return view.get(variantIndex(slot));
+    }
+
+    static final class View {
+        private LongItemBuffer buffer;
+        private long revision;
+        private final List<Map.Entry<String, Map.Entry<ItemVariant, Long>>> keyed = new ArrayList<>();
+
+        void refresh(LongItemBuffer source) {
+            long version = source.revision();
+            if (source == buffer && version == revision) return;
+            buffer = source;
+            revision = version;
+            keyed.clear();
+            for (Map.Entry<ItemVariant, Long> entry : source.snapshot().entrySet()) {
+                keyed.add(new AbstractMap.SimpleImmutableEntry<>(sortKey(entry.getKey()), entry));
+            }
+            keyed.sort(Comparator.comparing(Map.Entry::getKey));
         }
-        // 先为每个变体算好排序键再排序。原实现把键的计算放在 Comparator 里，
-        // 每次比较都会重建 ItemStack 并把 NBT 序列化成字符串（O(n log n) 次），
-        // 而本方法会被 Container.detectAndSendChanges 每 tick 对每个缓冲槽调用一次。
-        List<Map.Entry<String, Map.Entry<ItemVariant, Long>>> keyed = new ArrayList<>(entries.size());
-        for (Map.Entry<ItemVariant, Long> entry : entries) {
-            keyed.add(new AbstractMap.SimpleImmutableEntry<>(sortKey(entry.getKey()), entry));
+
+        Map.Entry<ItemVariant, Long> get(int index) {
+            return index >= 0 && index < keyed.size() ? keyed.get(index).getValue() : null;
         }
-        keyed.sort(Comparator.comparing(entry -> entry.getKey()));
-        return keyed.get(index).getValue();
     }
 
     /** 变体的稳定排序键，与历史排序规则一致：翻译键 + meta + NBT 字符串。 */
     private static String sortKey(ItemVariant variant) {
         ItemStack stack = variant.toSingleStack();
         String nbt = stack.hasTagCompound() ? stack.getTagCompound().toString() : "";
-        return stack.getTranslationKey() + ":" + stack.getMetadata() + ":" + nbt;
+        return stack.getItem().getRegistryName() + ":" + stack.getMetadata() + ":" + nbt;
     }
 }

@@ -28,6 +28,41 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  */
 class LongFluidBufferTest extends MinecraftBootstrap {
 
+    @Test void taggedFluidsRemainDistinctAcrossSavesAndRequests() {
+        LongFluidBuffer source = new LongFluidBuffer();
+        FluidStack stack = new FluidStack(FluidRegistry.WATER, 400);
+        stack.tag = new NBTTagCompound();
+        stack.tag.setInteger("grade", 1);
+        assertEquals(400, source.fill(stack, true));
+        stack.tag.setInteger("grade", 2);
+        LongInputFluidHandler input = new LongInputFluidHandler(source);
+        assertTrue(input.drain(stack, false) == null);
+        assertTrue(input.drain(stack, true) == null);
+        assertEquals(400, source.fill(stack, true));
+        assertEquals(0, source.getAmount(FluidRegistry.WATER));
+        NBTTagCompound save = new NBTTagCompound();
+        source.writeToNBT(save);
+        LongFluidBuffer loaded = new LongFluidBuffer();
+        loaded.readFromNBT(save);
+        assertEquals(2, loaded.size());
+        assertEquals(400, loaded.getAmount(new FluidVariant(stack)));
+        stack.tag.setInteger("grade", 1);
+        assertEquals(400, new LongInputFluidHandler(loaded).drain(stack, true).amount);
+        assertEquals(400, loaded.getTotalAmount());
+    }
+
+    @Test void reentrantExtractionCannotTakeReservedFluid() {
+        LongFluidBuffer buffer = new LongFluidBuffer();
+        FluidStack water = new FluidStack(FluidRegistry.WATER, 100);
+        buffer.fill(water, true);
+        assertEquals(50, buffer.transfer(new FluidVariant(water), 100, offered -> {
+            assertEquals(0, buffer.extract(FluidRegistry.WATER, 100));
+            assertEquals(100, buffer.fill(water, true));
+            return offered / 2;
+        }));
+        assertEquals(150, buffer.getTotalAmount());
+    }
+
     private static final Fluid WATER = FluidRegistry.WATER;
 
     /** 按 NBT 播种流体缓冲，用于构造"逼近 Long 上限"这类 fill 无法廉价到达的状态。 */

@@ -62,7 +62,7 @@ public class MMCEAddition implements ILateMixinLoader {
      * 注意：{@code processResources} 只会展开 {@code mcmod.info} 里的 {@code ${version}}
      * 占位符，<b>不会</b>改写本常量。
      */
-    public static final String VERSION = "1.4.6";
+    public static final String VERSION = "1.4.9";
 
     /**
      * 模组日志记录器。
@@ -158,6 +158,15 @@ public class MMCEAddition implements ILateMixinLoader {
     @Mod.EventHandler
     public void onServerStarting(FMLServerStartingEvent event) {
         proxy.onServerStarting(event);
+    }
+
+    @Mod.EventHandler
+    public void onServerStopped(net.minecraftforge.fml.common.event.FMLServerStoppedEvent event) {
+        com.github.aeddddd.mmceaddition.manager.HatchProfiler.INSTANCE.setEnabled(false);
+        com.github.aeddddd.mmceaddition.manager.ServerTickMonitor.INSTANCE.reset();
+        com.github.aeddddd.mmceaddition.manager.HatchAdminManager.reset();
+        com.github.aeddddd.mmceaddition.manager.MEAsyncOutputManager.INSTANCE.reset();
+        com.github.aeddddd.mmceaddition.search.IndexedSearch.invalidate();
     }
 
     /**

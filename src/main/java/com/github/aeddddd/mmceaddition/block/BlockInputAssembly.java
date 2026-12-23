@@ -4,7 +4,6 @@ import com.github.aeddddd.mmceaddition.MMCEAddition;
 import com.github.aeddddd.mmceaddition.MMCEAdditionCreativeTab;
 import com.github.aeddddd.mmceaddition.gui.GuiHandler;
 import com.github.aeddddd.mmceaddition.tile.TileInputAssembly;
-import hellfirepvp.modularmachinery.common.block.BlockMachineComponent;
 import net.minecraft.block.material.Material;
 import net.minecraft.block.state.IBlockState;
 import net.minecraft.entity.player.EntityPlayer;
@@ -30,7 +29,7 @@ import javax.annotation.Nullable;
  * 被机器同时识别为物品输入总线与流体输入仓。
  * 右键打开缓冲视图 GUI（与 MMCE 仓室一致：任意右键均打开，见 BlockBus）。
  */
-public class BlockInputAssembly extends BlockMachineComponent {
+public class BlockInputAssembly extends BlockStoredComponent {
 
     public BlockInputAssembly() {
         super(Material.IRON);

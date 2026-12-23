@@ -4,7 +4,6 @@ import com.github.aeddddd.mmceaddition.MMCEAddition;
 import com.github.aeddddd.mmceaddition.tile.TileMEPatternAssembly;
 import com.github.aeddddd.mmceaddition.MMCEAdditionCreativeTab;
 import com.github.aeddddd.mmceaddition.gui.GuiHandler;
-import hellfirepvp.modularmachinery.common.block.BlockMachineComponent;
 import net.minecraft.block.material.Material;
 import net.minecraft.block.state.IBlockState;
 import net.minecraft.nbt.NBTTagCompound;
@@ -23,7 +22,7 @@ import javax.annotation.Nullable;
 /**
  * ME 样板总成方块。
  */
-public class BlockMEPatternAssembly extends BlockMachineComponent {
+public class BlockMEPatternAssembly extends BlockStoredComponent {
 
     public BlockMEPatternAssembly() {
         super(Material.IRON);
@@ -89,7 +88,8 @@ public class BlockMEPatternAssembly extends BlockMachineComponent {
     }
 
     @Override
-    public void dropBlockAsItemWithChance(World world, BlockPos pos, IBlockState state, float chance, int fortune) {
+    public void getDrops(net.minecraft.util.NonNullList<ItemStack> drops, net.minecraft.world.IBlockAccess world,
+                         BlockPos pos, IBlockState state, int fortune) {
         // 破坏时保存 NBT 到掉落物
         TileEntity tile = world.getTileEntity(pos);
         if (tile instanceof TileMEPatternAssembly) {
@@ -100,9 +100,9 @@ public class BlockMEPatternAssembly extends BlockMachineComponent {
             if (!tag.isEmpty()) {
                 drop.setTagCompound(tag);
             }
-            spawnAsEntity(world, pos, drop);
+            drops.add(drop);
         } else {
-            super.dropBlockAsItemWithChance(world, pos, state, chance, fortune);
+            drops.add(new ItemStack(this));
         }
     }
 

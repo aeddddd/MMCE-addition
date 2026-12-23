@@ -4,7 +4,6 @@ import com.github.aeddddd.mmceaddition.MMCEAddition;
 import com.github.aeddddd.mmceaddition.MMCEAdditionCreativeTab;
 import com.github.aeddddd.mmceaddition.gui.GuiHandler;
 import com.github.aeddddd.mmceaddition.tile.TileMEAsyncFluidOutputHatch;
-import hellfirepvp.modularmachinery.common.block.BlockMachineComponent;
 import net.minecraft.block.material.Material;
 import net.minecraft.block.state.IBlockState;
 import net.minecraft.entity.player.EntityPlayer;
@@ -28,7 +27,7 @@ import javax.annotation.Nullable;
  * <p>
  * 与 {@link BlockMEAsyncItemOutputBus} 类似，但处理流体输出。
  */
-public class BlockMEAsyncFluidOutputHatch extends BlockMachineComponent {
+public class BlockMEAsyncFluidOutputHatch extends BlockStoredComponent {
 
     public BlockMEAsyncFluidOutputHatch() {
         super(Material.IRON);

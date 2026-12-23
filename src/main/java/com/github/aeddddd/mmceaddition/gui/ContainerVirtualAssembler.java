@@ -22,16 +22,16 @@ import javax.annotation.Nonnull;
 /**
  * 虚拟装配台容器。
  * <p>
- * 布局（248x252，与 GUI 纹理坐标一致）：
+ * 布局（248x240）：
  * <ul>
  *   <li>缓存槽可视窗口：9x2，起始 (8, 126)，滚轮翻页访问全部缓存槽</li>
  *   <li>输出槽：(224, 104)，只允许取出</li>
- *   <li>玩家背包：起始 (8, 176)，快捷栏 y=234</li>
+ *   <li>玩家背包：起始 (8, 165)，快捷栏 y=220</li>
  * </ul>
  * 缓存槽交互不走原版 slotClick 合并路径——原版会把物品 grow 到
  * getStackInSlot 返回的显示副本上导致吞物品，且按 maxStackSize 封顶 64。
  * 这里对缓存槽覆写 slotClick / transferStackInSlot，直接经可视窗口 handler
- * 以 int 计数合并/取出（服务端权威，客户端本地预测 + 同步纠正）。
+ * 以 int 计数合并/取出。客户端只接收窗口同步，避免预测写入显示用占位堆。
  */
 public class ContainerVirtualAssembler extends Container {
 
@@ -55,6 +55,8 @@ public class ContainerVirtualAssembler extends Container {
     private int lastSyncedScrollOffset = -1;
     private int lastSyncedMaxOffset = -1;
     private int lastSyncedAssembleCount = -1;
+    private long lastRevision = -1, lastGeneration = -1;
+    private String lastMachine;
     private final int[] lastSentCounts = new int[BUFFER_VISIBLE];
 
     public ContainerVirtualAssembler(TileVirtualAssembler owner, EntityPlayer player) {
@@ -76,15 +78,15 @@ public class ContainerVirtualAssembler extends Container {
             }
         });
 
-        // 玩家背包：起始 (8, 176)
+        // 玩家背包：起始 (8, 165)
         for (int i = 0; i < 3; i++) {
             for (int j = 0; j < 9; j++) {
-                addSlotToContainer(new Slot(player.inventory, j + i * 9 + 9, 8 + j * 18, 176 + i * 18));
+                addSlotToContainer(new Slot(player.inventory, j + i * 9 + 9, 8 + j * 18, 165 + i * 18));
             }
         }
         // 快捷栏
         for (int i = 0; i < 9; i++) {
-            addSlotToContainer(new Slot(player.inventory, i, 8 + i * 18, 234));
+            addSlotToContainer(new Slot(player.inventory, i, 8 + i * 18, 220));
         }
     }
 
@@ -109,7 +111,7 @@ public class ContainerVirtualAssembler extends Container {
     }
 
     public void setBufferScrollOffset(int offset) {
-        this.bufferScrollOffset = Math.max(0, offset);
+        this.bufferScrollOffset = Math.min(maxBufferScrollOffset, Math.max(0, offset) / 9 * 9);
     }
 
     public int getMaxBufferScrollOffset() {
@@ -123,7 +125,7 @@ public class ContainerVirtualAssembler extends Container {
 
     @Override
     public boolean canInteractWith(EntityPlayer player) {
-        return owner.getWorld().getTileEntity(owner.getPos()) == owner &&
+        return player.world == owner.getWorld() && !owner.isInvalid() && owner.getWorld().getTileEntity(owner.getPos()) == owner &&
                 player.getDistanceSq(owner.getPos().add(0.5, 0.5, 0.5)) <= 64.0;
     }
 
@@ -131,49 +133,51 @@ public class ContainerVirtualAssembler extends Container {
 
     @Override
     public ItemStack slotClick(int slotId, int dragType, ClickType clickType, EntityPlayer player) {
-        if (slotId >= 0 && slotId < BUFFER_VISIBLE) {
-            if (clickType == ClickType.QUICK_CRAFT) {
-                // 禁止拖拽涂抹进缓存槽：原版路径会操作显示副本导致吞物品
-                return ItemStack.EMPTY;
-            }
-            if (clickType == ClickType.PICKUP) {
-                ItemStack cursor = player.inventory.getItemStack();
-                if (!cursor.isEmpty()) {
-                    if (cursor.getItem() instanceof ItemMachineData) {
-                        return ItemStack.EMPTY;
-                    }
-                    if (dragType == 1) {
-                        // 右键：放入 1 个
-                        ItemStack one = cursor.copy();
-                        one.setCount(1);
-                        ItemStack remainder = bufferView.insertItem(slotId, one, false);
-                        if (remainder.isEmpty()) {
-                            cursor.shrink(1);
-                        }
-                    } else {
-                        // 左键：整组放入（int 级合并）
-                        ItemStack remainder = bufferView.insertItem(slotId, cursor, false);
-                        player.inventory.setItemStack(remainder.isEmpty() ? ItemStack.EMPTY : remainder);
-                    }
-                    return player.inventory.getItemStack();
-                }
-                // 取出：左键一组 / 右键半组（不超过 maxStackSize，超出部分留在缓存中）
-                ItemStack held = bufferView.getStackInSlot(slotId);
-                if (held.isEmpty()) {
-                    return ItemStack.EMPTY;
-                }
-                int max = Math.max(1, held.getMaxStackSize());
-                int amount = dragType == 0 ? max : Math.max(1, max / 2);
-                ItemStack extracted = bufferView.extractItem(slotId, amount, false);
-                player.inventory.setItemStack(extracted);
-                return extracted;
-            }
+        if (slotId < 0 || (slotId >= BUFFER_VISIBLE && clickType != ClickType.QUICK_MOVE)) {
+            return super.slotClick(slotId, dragType, clickType, player);
         }
-        return super.slotClick(slotId, dragType, clickType, player);
+        if (slotId >= inventorySlots.size() || player.world.isRemote) return ItemStack.EMPTY;
+        try {
+            if (clickType == ClickType.QUICK_MOVE) transferStackInSlot(player, slotId);
+            else if (clickType == ClickType.SWAP) BufferClicks.hotbar(bufferView, slotId, player, dragType);
+            else if (clickType == ClickType.PICKUP && (dragType == 0 || dragType == 1)) pickup(slotId, dragType, player);
+            return ItemStack.EMPTY;
+        } finally {
+            BufferClicks.sync(this, player);
+        }
+    }
+
+    private void pickup(int slotId, int button, EntityPlayer player) {
+        ItemStack cursor = player.inventory.getItemStack();
+        if (cursor.isEmpty()) {
+            ItemStack held = bufferView.getStackInSlot(slotId);
+            if (held.isEmpty()) return;
+            int shown = Math.min(Math.max(1, held.getMaxStackSize()), bufferView.getTrueCount(slotId));
+            player.inventory.setItemStack(bufferView.extractItem(slotId, button == 0 ? shown : (shown + 1) / 2, false));
+        } else if (button == 1) {
+            ItemStack one = cursor.copy();
+            one.setCount(1);
+            if (bufferView.insertItem(slotId, one, false).isEmpty()) {
+                cursor.shrink(1);
+            }
+        } else {
+            player.inventory.setItemStack(bufferView.insertItem(slotId, cursor, false));
+        }
+    }
+
+    @Override
+    public boolean canDragIntoSlot(Slot slot) {
+        return !(slot instanceof BufferSlot) && super.canDragIntoSlot(slot);
+    }
+
+    @Override
+    public boolean canMergeSlot(ItemStack stack, Slot slot) {
+        return !(slot instanceof BufferSlot) && super.canMergeSlot(stack, slot);
     }
 
     @Override
     public ItemStack transferStackInSlot(EntityPlayer player, int index) {
+        if (index < 0 || index >= inventorySlots.size() || player.world.isRemote) return ItemStack.EMPTY;
         Slot slot = inventorySlots.get(index);
         if (slot == null || !slot.getHasStack()) {
             return ItemStack.EMPTY;
@@ -187,11 +191,11 @@ public class ContainerVirtualAssembler extends Container {
             }
             ItemStack result = extracted.copy();
             if (!mergeItemStack(extracted, PLAYER_START, PLAYER_START + 36, false)) {
-                bufferView.returnToBuffer(index, extracted);
+                bufferView.returnToBuffer(index, extracted, player);
                 return ItemStack.EMPTY;
             }
             if (!extracted.isEmpty()) {
-                bufferView.returnToBuffer(index, extracted);
+                bufferView.returnToBuffer(index, extracted, player);
             }
             slot.onSlotChanged();
             return result;
@@ -241,12 +245,12 @@ public class ContainerVirtualAssembler extends Container {
 
     @Override
     public void detectAndSendChanges() {
-        super.detectAndSendChanges();
-
-        maxBufferScrollOffset = Math.max(0, roundDownToRow(owner.getBuffer().getSlots() - BUFFER_VISIBLE));
+        maxBufferScrollOffset = Math.max(0, (owner.getBuffer().getSlots() - BUFFER_VISIBLE + 8) / 9 * 9);
         if (bufferScrollOffset > maxBufferScrollOffset) {
             bufferScrollOffset = maxBufferScrollOffset;
         }
+        super.detectAndSendChanges();
+        if (owner.getWorld() != null && owner.getWorld().isRemote) return;
         if (lastSyncedScrollOffset != bufferScrollOffset) {
             for (IContainerListener listener : listeners) {
                 listener.sendWindowProperty(this, 0, bufferScrollOffset);
@@ -260,8 +264,13 @@ public class ContainerVirtualAssembler extends Container {
             lastSyncedMaxOffset = maxBufferScrollOffset;
         }
 
-        int k = selectedMachine == null ? 0 : Math.min(owner.getAssembleCount(selectedMachine), 32767);
-        assembleCount = k;
+        long generation = com.github.aeddddd.mmceaddition.virtual.MachineMaterialAnalyzer.generation();
+        if (lastRevision != owner.getRevision() || generation != lastGeneration || !java.util.Objects.equals(lastMachine, selectedMachine)) {
+            lastRevision = owner.getRevision();
+            lastGeneration = generation;
+            lastMachine = selectedMachine;
+            assembleCount = selectedMachine == null ? 0 : Math.min(owner.getAssembleCount(selectedMachine), 32767);
+        }
         if (lastSyncedAssembleCount != assembleCount) {
             for (IContainerListener listener : listeners) {
                 listener.sendWindowProperty(this, 2, assembleCount);
@@ -280,17 +289,13 @@ public class ContainerVirtualAssembler extends Container {
         }
         if (changed) {
             System.arraycopy(counts, 0, lastSentCounts, 0, BUFFER_VISIBLE);
-            PktVirtualAssemblerCounts pkt = new PktVirtualAssemblerCounts(counts);
+            PktVirtualAssemblerCounts pkt = new PktVirtualAssemblerCounts(windowId, counts);
             for (IContainerListener listener : listeners) {
                 if (listener instanceof EntityPlayerMP) {
                     PacketHandler.INSTANCE.sendTo(pkt, (EntityPlayerMP) listener);
                 }
             }
         }
-    }
-
-    private static int roundDownToRow(int slots) {
-        return Math.max(0, (slots / 9) * 9);
     }
 
     @Override
@@ -339,7 +344,7 @@ public class ContainerVirtualAssembler extends Container {
     /**
      * 缓存槽可视窗口：18 个槽位映射到底层缓存的 [scrollOffset, scrollOffset+18)。
      * <p>
-     * 服务端直接代理 Tile 缓存（真写）；客户端维护本地缓存做点击预测，
+     * 服务端直接代理 Tile 缓存；客户端维护本地显示缓存，
      * 真实数量（int）由 {@link PktVirtualAssemblerCounts} 同步，显示堆只作占位。
      */
     public static class BufferViewHandler implements IItemHandlerModifiable {
@@ -367,7 +372,7 @@ public class ContainerVirtualAssembler extends Container {
         }
 
         public boolean isItemValidForSlot(int slot, ItemStack stack) {
-            return !(stack.getItem() instanceof ItemMachineData);
+            return actualSlot(slot) < container.getOwner().getBuffer().getSlots() && !(stack.getItem() instanceof ItemMachineData);
         }
 
         public int getTrueCount(int slot) {
@@ -419,31 +424,7 @@ public class ContainerVirtualAssembler extends Container {
             if (stack.isEmpty() || slot < 0 || slot >= BUFFER_VISIBLE || !isItemValidForSlot(slot, stack)) {
                 return stack;
             }
-            if (isClient()) {
-                // 客户端点击预测：基于本地缓存模拟合并，服务端随后推送权威数据纠正。
-                // 大数量槽位（真实数量 > maxStackSize）的显示堆恒为 1，预测不改变它，
-                // 数字始终由 trueCount overlay 绘制，避免双份数字叠加。
-                ItemStack cached = clientCache[slot];
-                if (cached.isEmpty()) {
-                    if (!simulate) {
-                        clientCache[slot] = stack.copy();
-                    }
-                    return ItemStack.EMPTY;
-                }
-                if (!new ItemVariant(cached).equals(new ItemVariant(stack))) {
-                    return stack;
-                }
-                if (!simulate) {
-                    int maxStack = Math.max(1, cached.getMaxStackSize());
-                    if (clientTrueCounts[slot] <= maxStack) {
-                        cached.grow(stack.getCount());
-                        if (cached.getCount() > maxStack) {
-                            cached.setCount(1);
-                        }
-                    }
-                }
-                return ItemStack.EMPTY;
-            }
+            if (isClient()) return stack;
             return container.getOwner().getBuffer().insertItem(actualSlot(slot), stack, simulate);
         }
 
@@ -453,22 +434,7 @@ public class ContainerVirtualAssembler extends Container {
             if (slot < 0 || slot >= BUFFER_VISIBLE || amount <= 0) {
                 return ItemStack.EMPTY;
             }
-            if (isClient()) {
-                ItemStack cached = clientCache[slot];
-                if (cached.isEmpty()) {
-                    return ItemStack.EMPTY;
-                }
-                // 大数量槽位显示堆恒为 1：预测取出按显示堆语义返回，不改缓存（同步会纠正）
-                boolean bigSlot = clientTrueCounts[slot] > Math.max(1, cached.getMaxStackSize());
-                int toExtract = bigSlot ? Math.min(amount, cached.getMaxStackSize())
-                        : Math.min(amount, cached.getCount());
-                ItemStack result = cached.copy();
-                result.setCount(toExtract);
-                if (!simulate && !bigSlot) {
-                    cached.shrink(toExtract);
-                }
-                return result;
-            }
+            if (isClient()) return ItemStack.EMPTY;
             ItemStack current = container.getOwner().getBuffer().getStackInSlot(actualSlot(slot));
             if (current.isEmpty()) {
                 return ItemStack.EMPTY;
@@ -481,14 +447,16 @@ public class ContainerVirtualAssembler extends Container {
         /**
          * 把物品退回缓存（shift 取出时背包放不下的剩余部分）。
          */
-        public void returnToBuffer(int slot, @Nonnull ItemStack stack) {
-            if (isClient() || stack.isEmpty() || slot < 0 || slot >= BUFFER_VISIBLE) {
+        public void returnToBuffer(int slot, @Nonnull ItemStack stack, EntityPlayer player) {
+            if (stack.isEmpty() || slot < 0 || slot >= BUFFER_VISIBLE) {
                 return;
             }
+            if (isClient()) return;
             ItemStack remainder = container.getOwner().getBuffer().insertItem(actualSlot(slot), stack, false);
             if (!remainder.isEmpty()) {
                 // 原槽已满/被占：退到缓存任意位置
-                container.getOwner().getBuffer().insertAnywhere(remainder, false);
+                remainder = container.getOwner().getBuffer().insertAnywhere(remainder, false);
+                if (!remainder.isEmpty()) player.dropItem(remainder, false);
             }
             container.getOwner().markDirty();
         }

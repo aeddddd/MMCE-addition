@@ -45,6 +45,8 @@ public class PktHatchAdminSync implements IMessage {
 
     /** 性能采样是否开启。 */
     public boolean profilerEnabled;
+    public long viewId;
+    public int mask, filter, order, dimension;
 
     // ---- 服务器整体 ----
     /** 窗口平均单 tick 耗时（毫秒）。 */
@@ -62,6 +64,7 @@ public class PktHatchAdminSync implements IMessage {
     public long mgrTotalInjectedItems;
     public long mgrTotalInjectedFluids;
     public long mgrTotalOps;
+    public long[] inputStats = new long[12];
     /** 各类注册数：[物品总线, 流体仓, 样板总成, 输出总成]。 */
     public int[] mgrRegistered = new int[4];
     /** 各类待处理积压数，顺序同上。 */
@@ -110,8 +113,13 @@ public class PktHatchAdminSync implements IMessage {
     /**
      * 服务端构建：扫描世界并汇总性能统计。
      */
-    public static PktHatchAdminSync build(World world, int typeMask, int netFilter, int sortBy) {
+    public static PktHatchAdminSync build(net.minecraft.entity.player.EntityPlayerMP player, int typeMask, int netFilter, int sortBy) {
+        World world = player.getServerWorld();
         PktHatchAdminSync pkt = new PktHatchAdminSync();
+        pkt.mask = typeMask;
+        pkt.filter = netFilter;
+        pkt.order = sortBy;
+        pkt.dimension = player.dimension;
         pkt.profilerEnabled = HatchProfiler.INSTANCE.isEnabled();
         pkt.profilerNanosHistory = pkt.profilerEnabled
                 ? HatchProfiler.INSTANCE.historySecondNanosChronological() : new long[0];
@@ -129,6 +137,7 @@ public class PktHatchAdminSync implements IMessage {
         pkt.mgrTotalInjectedItems = mgr.getStatTotalInjectedItems();
         pkt.mgrTotalInjectedFluids = mgr.getStatTotalInjectedFluids();
         pkt.mgrTotalOps = mgr.getStatTotalOps();
+        pkt.inputStats = com.github.aeddddd.mmceaddition.manager.MEInputManager.INSTANCE.stats();
         pkt.mgrRegistered = mgr.getRegisteredCounts();
         pkt.mgrDirty = mgr.getDirtyCounts();
         pkt.mgrCycleHistory = mgr.getHistoryCycleMicros();
@@ -137,6 +146,7 @@ public class PktHatchAdminSync implements IMessage {
         pkt.mgrOpsHistory = mgr.getHistoryInjectedOps();
 
         HatchAdminManager.ScanResult result = HatchAdminManager.scan(world, typeMask, netFilter, sortBy);
+        pkt.viewId = HatchAdminManager.remember(player, result, typeMask, netFilter, sortBy);
         pkt.totalFound = result.totalFound;
         pkt.onlineCount = result.onlineCount;
         pkt.offlineCount = result.offlineCount;
@@ -159,6 +169,11 @@ public class PktHatchAdminSync implements IMessage {
 
     @Override
     public void fromBytes(ByteBuf buf) {
+        viewId = buf.readLong();
+        mask = buf.readInt();
+        filter = buf.readByte();
+        order = buf.readByte();
+        dimension = buf.readInt();
         profilerEnabled = buf.readBoolean();
         serverMspt = buf.readDouble();
         serverTps = buf.readDouble();
@@ -170,6 +185,7 @@ public class PktHatchAdminSync implements IMessage {
         mgrTotalInjectedItems = buf.readLong();
         mgrTotalInjectedFluids = buf.readLong();
         mgrTotalOps = buf.readLong();
+        for (int i = 0; i < inputStats.length; i++) inputStats[i] = buf.readLong();
         for (int i = 0; i < 4; i++) {
             mgrRegistered[i] = buf.readInt();
         }
@@ -208,6 +224,11 @@ public class PktHatchAdminSync implements IMessage {
 
     @Override
     public void toBytes(ByteBuf buf) {
+        buf.writeLong(viewId);
+        buf.writeInt(mask);
+        buf.writeByte(filter);
+        buf.writeByte(order);
+        buf.writeInt(dimension);
         buf.writeBoolean(profilerEnabled);
         buf.writeDouble(serverMspt);
         buf.writeDouble(serverTps);
@@ -219,6 +240,7 @@ public class PktHatchAdminSync implements IMessage {
         buf.writeLong(mgrTotalInjectedItems);
         buf.writeLong(mgrTotalInjectedFluids);
         buf.writeLong(mgrTotalOps);
+        for (long stat : inputStats) buf.writeLong(stat);
         for (int i = 0; i < 4; i++) {
             buf.writeInt(mgrRegistered[i]);
         }

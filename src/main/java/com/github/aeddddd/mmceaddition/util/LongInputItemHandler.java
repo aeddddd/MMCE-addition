@@ -2,7 +2,6 @@ package com.github.aeddddd.mmceaddition.util;
 
 import hellfirepvp.modularmachinery.common.util.IItemHandlerImpl;
 import net.minecraft.item.ItemStack;
-import net.minecraft.util.EnumFacing;
 
 import javax.annotation.Nonnull;
 import javax.annotation.Nullable;
@@ -39,25 +38,9 @@ public class LongInputItemHandler extends IItemHandlerImpl {
     private final ItemVariant[] slotVariants = new ItemVariant[VISIBLE_SLOTS];
 
     public LongInputItemHandler(LongItemBuffer buffer) {
+        // MMCE ItemUtils 通过虚方法读写和复制。槽号由 slotVariants 管理，
+        // 无需再给每个检查副本建立 200 组 SlotStackHolder 和 AtomicReference。
         this.buffer = buffer;
-
-        this.allowAnySlots = false;
-        this.accessibleSides = new EnumFacing[0];
-        this.slotLimits = new int[VISIBLE_SLOTS];
-        this.inventory = new SlotStackHolder[VISIBLE_SLOTS];
-        for (int i = 0; i < VISIBLE_SLOTS; i++) {
-            this.slotLimits[i] = Integer.MAX_VALUE;
-            this.inventory[i] = new SlotStackHolder(i);
-            this.inventory[i].itemStack.set(ItemStack.EMPTY);
-            this.slotVariants[i] = null;
-        }
-        this.inSlots = new int[VISIBLE_SLOTS];
-        this.outSlots = new int[VISIBLE_SLOTS];
-        for (int i = 0; i < VISIBLE_SLOTS; i++) {
-            this.inSlots[i] = i;
-            this.outSlots[i] = i;
-        }
-        this.miscSlots = new int[0];
     }
 
     /**
@@ -86,6 +69,16 @@ public class LongInputItemHandler extends IItemHandlerImpl {
         return VISIBLE_SLOTS + catalystSlots();
     }
 
+    /**
+     * MMCE 查找配方输入时跳过连续空位。保留真实槽号和尾部催化剂，避免压缩后
+     * consumeAll 把结果写回错误槽位。直接检查映射，无需另维护可失效的占用表。
+     */
+    public synchronized int nextMappedSlot(int from) {
+        for (int i = from; i < VISIBLE_SLOTS; i++) if (slotVariants[i] != null) return i;
+        int next = Math.max(from, VISIBLE_SLOTS);
+        return next < getSlots() ? next : -1;
+    }
+
     @Nonnull
     @Override
     public synchronized ItemStack getStackInSlot(int slot) {
@@ -102,7 +95,7 @@ public class LongInputItemHandler extends IItemHandlerImpl {
         }
         long amount = buffer.getAmount(variant);
         if (amount <= 0) {
-            slotVariants[slot] = null;
+            if (buffer.stored(variant) == 0) slotVariants[slot] = null;
             return ItemStack.EMPTY;
         }
         ItemStack stack = variant.toSingleStack();
@@ -138,8 +131,7 @@ public class LongInputItemHandler extends IItemHandlerImpl {
             return stack.copy();
         }
 
-        ItemVariant existingVariant = slotVariants[targetSlot];
-        long current = existingVariant == null ? 0 : buffer.getAmount(existingVariant);
+        long current = buffer.stored(variant);
         long space = Long.MAX_VALUE - current;
         int count = stack.getCount();
         if (space <= 0) {
@@ -178,13 +170,13 @@ public class LongInputItemHandler extends IItemHandlerImpl {
         }
         long available = buffer.getAmount(variant);
         if (available <= 0) {
-            slotVariants[slot] = null;
+            if (buffer.stored(variant) == 0) slotVariants[slot] = null;
             return ItemStack.EMPTY;
         }
         int toExtract = (int) Math.min(amount, Math.min(available, Integer.MAX_VALUE));
         if (!simulate) {
-            buffer.extract(variant, toExtract);
-            if (buffer.getAmount(variant) <= 0) {
+            toExtract = (int) buffer.extract(variant, toExtract);
+            if (buffer.stored(variant) <= 0) {
                 slotVariants[slot] = null;
             }
         }
@@ -212,6 +204,7 @@ public class LongInputItemHandler extends IItemHandlerImpl {
         // 差额必须相对这个"可见数量"计算；若直接对比缓冲区的原始 long 数量，
         // 缓冲超过 int 上限（约 2.1G）时，一次消耗会把超出上限的部分全部吞掉。
         ItemVariant oldVariant = slotVariants[slot];
+        if (buffer.reserved(oldVariant)) return;
         long oldAmount = oldVariant == null ? 0 : buffer.getAmount(oldVariant);
         long visibleOld = Math.min(oldAmount, Integer.MAX_VALUE);
 
@@ -280,8 +273,34 @@ public class LongInputItemHandler extends IItemHandlerImpl {
      * @param amount  要抽取的数量
      * @return 实际抽取数量
      */
-    public long extract(@Nonnull ItemVariant variant, long amount) {
-        return buffer.extract(variant, amount);
+    public long transfer(ItemVariant variant, long amount, java.util.function.LongUnaryOperator accept) {
+        try {
+            return buffer.transfer(variant, amount, accept);
+        } finally {
+            synchronized (this) {
+                if (buffer.stored(variant) == 0) {
+                    int slot = findSlotWithVariant(variant, NO_OVERLAY);
+                    if (slot >= 0) slotVariants[slot] = null;
+                }
+            }
+        }
+    }
+
+    public synchronized long extract(@Nonnull ItemVariant variant, long amount) {
+        long taken = buffer.extract(variant, amount);
+        if (taken > 0 && buffer.stored(variant) == 0) {
+            int slot = findSlotWithVariant(variant, NO_OVERLAY);
+            if (slot >= 0) slotVariants[slot] = null;
+        }
+        return taken;
+    }
+
+    @Override
+    public synchronized void clear() {
+        buffer.clear();
+        for (int i = 0; i < slotVariants.length; i++) {
+            if (!buffer.reserved(slotVariants[i])) slotVariants[i] = null;
+        }
     }
 
     /**
@@ -292,11 +311,8 @@ public class LongInputItemHandler extends IItemHandlerImpl {
     }
 
     @Override
-    public IItemHandlerImpl copy() {
-        LongItemBuffer copiedBuffer = new LongItemBuffer();
-        copiedBuffer.readFromNBT(bufferToNbt());
-        ItemVariant[] copiedVariants = rebuildSlotVariants(copiedBuffer);
-        LongInputItemHandler copied = new LongInputItemHandler(copiedBuffer, copiedVariants);
+    public synchronized LongInputItemHandler copy() {
+        LongInputItemHandler copied = new LongInputItemHandler(buffer.copy(), slotVariants);
         // 副本的副本保留催化剂视图（数组内 ItemStack 不会被修改，浅拷贝即可）
         if (catalystView != null) {
             copied.setCatalystView(catalystView.clone());
@@ -330,6 +346,10 @@ public class LongInputItemHandler extends IItemHandlerImpl {
             if (effectiveVariant(overlay, i) == null) {
                 return i;
             }
+        }
+        // 历史接口允许直接取空底层缓冲。仅在映射已满时检查旧占位，试算不改映射。
+        for (int i = 0; i < VISIBLE_SLOTS; i++) {
+            if (!overlay.containsKey(i) && buffer.stored(slotVariants[i]) == 0) return i;
         }
         return -1;
     }
@@ -372,7 +392,7 @@ public class LongInputItemHandler extends IItemHandlerImpl {
                 return new FitResult(i, 0, true);
             }
 
-            long current = buffer.getAmount(variant) + claimedAmounts.getOrDefault(variant, 0L);
+            long current = buffer.stored(variant) + claimedAmounts.getOrDefault(variant, 0L);
             long space = Long.MAX_VALUE - current;
             if (space < stack.getCount()) {
                 return new FitResult(i, space, false);
@@ -481,20 +501,4 @@ public class LongInputItemHandler extends IItemHandlerImpl {
         }
     }
 
-    private ItemVariant[] rebuildSlotVariants(LongItemBuffer targetBuffer) {
-        ItemVariant[] variants = new ItemVariant[VISIBLE_SLOTS];
-        int index = 0;
-        for (Map.Entry<ItemVariant, Long> entry : targetBuffer.snapshot().entrySet()) {
-            if (entry.getValue() > 0 && index < VISIBLE_SLOTS) {
-                variants[index++] = entry.getKey();
-            }
-        }
-        return variants;
-    }
-
-    private net.minecraft.nbt.NBTTagCompound bufferToNbt() {
-        net.minecraft.nbt.NBTTagCompound tag = new net.minecraft.nbt.NBTTagCompound();
-        buffer.writeToNBT(tag);
-        return tag;
-    }
 }

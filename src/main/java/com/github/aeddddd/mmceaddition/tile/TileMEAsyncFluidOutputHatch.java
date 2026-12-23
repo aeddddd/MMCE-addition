@@ -37,7 +37,7 @@ import javax.annotation.Nullable;
  * 与 {@link TileMEAsyncItemOutputBus} 对应，处理流体输出。
  */
 public class TileMEAsyncFluidOutputHatch extends TileColorableMachineComponent
-        implements MachineComponentTile, IActionHost, IGridProxyable, IBufferObserver, IBufferViewProvider {
+        implements com.github.aeddddd.mmceaddition.util.IAutoIOControllable, MachineComponentTile, IActionHost, IGridProxyable, IBufferObserver, IBufferViewProvider {
 
     private final LongFluidBuffer fluidBuffer = new LongFluidBuffer(this);
     private final LongBufferFluidHandler fluidHandler = new LongBufferFluidHandler(fluidBuffer);
@@ -104,6 +104,7 @@ public class TileMEAsyncFluidOutputHatch extends TileColorableMachineComponent
 
     @Override
     public void gridChanged() {
+        if (fluidBuffer != null && !fluidBuffer.isEmpty()) onBufferNonEmpty();
     }
 
     @Nonnull
@@ -182,9 +183,19 @@ public class TileMEAsyncFluidOutputHatch extends TileColorableMachineComponent
         return super.getCapability(capability, facing);
     }
 
+    private volatile boolean autoIO = true;
+
+    @Override public boolean mmceaddition$isAutoIOEnabled() { return autoIO; }
+
+    @Override public void mmceaddition$setAutoIOEnabled(boolean enabled) {
+        autoIO = enabled;
+        if (enabled) MEAsyncOutputManager.INSTANCE.markDirty(this);
+    }
+
     @Override
     public void readCustomNBT(NBTTagCompound compound) {
         super.readCustomNBT(compound);
+        autoIO = !compound.hasKey("mmceAutoIO") || compound.getBoolean("mmceAutoIO");
         try {
             proxy.readFromNBT(compound);
         } catch (IllegalStateException e) {
@@ -198,6 +209,7 @@ public class TileMEAsyncFluidOutputHatch extends TileColorableMachineComponent
     @Override
     public void writeCustomNBT(NBTTagCompound compound) {
         super.writeCustomNBT(compound);
+        compound.setBoolean("mmceAutoIO", autoIO);
         proxy.writeToNBT(compound);
         NBTTagCompound bufferTag = new NBTTagCompound();
         fluidBuffer.writeToNBT(bufferTag);
@@ -206,11 +218,18 @@ public class TileMEAsyncFluidOutputHatch extends TileColorableMachineComponent
 
     public void writeBufferToNBT(NBTTagCompound compound) {
         fluidBuffer.writeToNBT(compound);
+        if (!autoIO) compound.setBoolean("mmceAutoIO", false);
     }
 
     public void readBufferFromNBT(NBTTagCompound compound) {
         fluidBuffer.readFromNBT(compound);
+        autoIO = !compound.hasKey("mmceAutoIO") || compound.getBoolean("mmceAutoIO");
+        if (autoIO) MEAsyncOutputManager.INSTANCE.markDirty(this);
+        markDirty();
     }
+
+    @Override public void onBufferChanged() { IBufferObserver.requestSave(this); }
+    @Override public void onNewVariant() { onBufferNonEmpty(); }
 
     @Override
     public void onBufferNonEmpty() {

@@ -28,12 +28,12 @@ public class PatternAssemblySlot implements IBufferObserver {
 
     // 原始样板（玩家编码的 1x 样板）
     @Nullable
-    private ICraftingPatternDetails patternDetails;
+    private volatile ICraftingPatternDetails patternDetails;
 
     // 输入缓冲：AE pushPattern 写入，机器配方消耗
     private final LongItemBuffer inputItemBuffer;
     private final LongFluidBuffer inputFluidBuffer;
-    private final LongInputItemHandler inputItemHandler;
+    private volatile LongInputItemHandler inputItemHandler;
     private final LongInputFluidHandler inputFluidHandler;
 
     // 输出缓冲：机器产物写入，MEAsyncOutputManager 批量注入 AE
@@ -46,16 +46,13 @@ public class PatternAssemblySlot implements IBufferObserver {
     @Nonnull
     private final ItemStack[] catalysts = new ItemStack[CATALYST_SLOTS];
 
-    // 当前是否有配方正在使用该槽（用于 isBusy）
-    private boolean active = false;
-
     public PatternAssemblySlot(int index, TileMEPatternAssembly owner) {
         this.index = index;
         this.owner = owner;
 
-        this.inputItemBuffer = new LongItemBuffer(this);
-        this.inputFluidBuffer = new LongFluidBuffer(this);
-        this.inputItemHandler = new LongInputItemHandler(this.inputItemBuffer);
+        IBufferObserver inputObserver = IBufferObserver.input(owner);
+        this.inputItemBuffer = new LongItemBuffer(inputObserver);
+        this.inputFluidBuffer = new LongFluidBuffer(inputObserver);
         this.inputFluidHandler = new LongInputFluidHandler(this.inputFluidBuffer);
 
         this.outputItemBuffer = new LongItemBuffer(this);
@@ -96,7 +93,13 @@ public class PatternAssemblySlot implements IBufferObserver {
     }
 
     public LongInputItemHandler getInputItemHandler() {
-        return inputItemHandler;
+        // 未用的页无需为每个槽分配 200 项变体表。
+        LongInputItemHandler handler = inputItemHandler;
+        if (handler != null) return handler;
+        synchronized (this) {
+            if (inputItemHandler == null) inputItemHandler = new LongInputItemHandler(inputItemBuffer);
+            return inputItemHandler;
+        }
     }
 
     public LongInputFluidHandler getInputFluidHandler() {
@@ -160,14 +163,17 @@ public class PatternAssemblySlot implements IBufferObserver {
         return false;
     }
 
-    // ==================== 激活状态 ====================
-
-    public boolean isActive() {
-        return active;
-    }
-
-    public void setActive(boolean active) {
-        this.active = active;
+    /** 催化剂按存在性展示，副本不能修改 GUI 中的真实物品。 */
+    public ItemStack[] copyCatalysts() {
+        ItemStack[] view = new ItemStack[catalysts.length];
+        int count = 0;
+        for (ItemStack catalyst : catalysts) {
+            if (catalyst.isEmpty()) continue;
+            ItemStack single = catalyst.copy();
+            single.setCount(1);
+            view[count++] = single;
+        }
+        return java.util.Arrays.copyOf(view, count);
     }
 
     /**
@@ -188,11 +194,25 @@ public class PatternAssemblySlot implements IBufferObserver {
      *
      * @param inputs 物品原料（AE 的 InventoryCrafting 内容，已剔除流体假物品）
      * @param fluids 流体原料（AE2FC 假物品解码结果）
-     * @return true 表示随后调用 {@link #pushPattern} 与 {@link #pushPatternFluid} 必定全部成功
+     * @return 当前时刻能否接收；实际提交统一使用 tryPush
      */
     public boolean canAcceptAll(@Nonnull ItemStack[] inputs, @Nonnull FluidStack[] fluids) {
-        return inputItemHandler.wouldAcceptAll(inputs)
+        return getInputItemHandler().wouldAcceptAll(inputs)
                 && (fluids.length == 0 || inputFluidHandler.wouldAcceptAll(fluids));
+    }
+
+    /** 顺序固定为物品 handler → 物品缓冲 → 流体缓冲。检查和提交不可被外部写入穿插。 */
+    public boolean tryPush(ItemStack[] inputs, FluidStack[] fluids) {
+        synchronized (getInputItemHandler()) {
+            synchronized (inputItemBuffer) {
+                synchronized (inputFluidBuffer) {
+                    if (fluids.length > 0 && !inputFluidBuffer.wouldAcceptAll(fluids)) return false;
+                    if (!inputItemHandler.insertAll(inputs)) return false;
+                    fillChecked(fluids);
+                    return true;
+                }
+            }
+        }
     }
 
     /**
@@ -207,27 +227,22 @@ public class PatternAssemblySlot implements IBufferObserver {
     public boolean pushPattern(@Nonnull ItemStack[] inputs) {
         // 通过 inputItemHandler 写入，以同步建立槽位-变体映射，
         // 确保 MMCE 的配方检查/消耗能读取到缓冲内容。
-        return inputItemHandler.insertAll(inputs);
+        return getInputItemHandler().insertAll(inputs);
     }
 
-    /**
-     * 把流体原料写入该槽的输入缓冲（由 AE2FC 流体假物品解码而来）。
-     * <p>
-     * 调用方应先经 {@link #canAcceptAll} 判定：本方法逐个填充，若中途出现未被完整接收的流体，
-     * 只能如实返回 false（调用方据此整体拒收并保留调试信息），无法回滚已写入的部分。
-     *
-     * @return true 表示全部流体都被完整接收；false 表示存在被拒或只被部分接收的流体
-     */
+    /** 单独推送流体也必须先校验整批容量。 */
     public boolean pushPatternFluid(@Nonnull FluidStack[] fluids) {
-        boolean allAccepted = true;
-        for (FluidStack fluid : fluids) {
-            if (fluid == null || fluid.amount <= 0) continue;
-            int accepted = inputFluidBuffer.fill(fluid, true);
-            if (accepted < fluid.amount) {
-                allAccepted = false;
-            }
+        synchronized (inputFluidBuffer) {
+            if (!inputFluidBuffer.wouldAcceptAll(fluids)) return false;
+            fillChecked(fluids);
+            return true;
         }
-        return allAccepted;
+    }
+
+    private void fillChecked(FluidStack[] fluids) {
+        for (FluidStack fluid : fluids) {
+            if (fluid != null && fluid.amount > 0) inputFluidBuffer.fill(fluid, true);
+        }
     }
 
     /**
@@ -237,7 +252,7 @@ public class PatternAssemblySlot implements IBufferObserver {
      */
     @Nullable
     public String describeRejection(@Nonnull ItemStack[] inputs, @Nonnull FluidStack[] fluids) {
-        String itemReason = inputItemHandler.describeRejection(inputs);
+        String itemReason = getInputItemHandler().describeRejection(inputs);
         if (itemReason != null) {
             return itemReason;
         }
@@ -249,10 +264,13 @@ public class PatternAssemblySlot implements IBufferObserver {
 
     // ==================== IBufferObserver ====================
 
+    @Override public void onBufferChanged() { IBufferObserver.requestSave(owner); }
+    @Override public void onNewVariant() { onBufferNonEmpty(); }
+
     @Override
     public void onBufferNonEmpty() {
         // 输出缓冲非空时通知异步输出管理器
-        if (owner != null && !owner.getWorld().isRemote) {
+        if (owner != null && owner.getWorld() != null && !owner.getWorld().isRemote) {
             owner.markOutputDirty(this);
         }
     }
@@ -283,7 +301,7 @@ public class PatternAssemblySlot implements IBufferObserver {
         if (compound.hasKey("Input")) {
             NBTTagCompound inputTag = compound.getCompoundTag("Input");
             inputItemBuffer.readFromNBT(inputTag);
-            inputItemHandler.syncWithBuffer();
+            if (inputItemHandler != null || !inputItemBuffer.isEmpty()) getInputItemHandler().syncWithBuffer();
             inputFluidBuffer.readFromNBT(inputTag);
         }
         if (compound.hasKey("Output")) {

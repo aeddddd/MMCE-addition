@@ -48,5 +48,6 @@ public class PacketHandler {
                 PktHatchProfilerToggle.class, id++, Side.SERVER);
         INSTANCE.registerMessage(PktHatchAdminSync.Handler.class,
                 PktHatchAdminSync.class, id++, Side.CLIENT);
+        INSTANCE.registerMessage(PktPatternStatus.Handler.class, PktPatternStatus.class, id++, Side.CLIENT);
     }
 }

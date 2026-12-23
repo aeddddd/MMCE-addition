@@ -4,7 +4,6 @@ import com.github.aeddddd.mmceaddition.MMCEAddition;
 import com.github.aeddddd.mmceaddition.MMCEAdditionCreativeTab;
 import com.github.aeddddd.mmceaddition.gui.GuiHandler;
 import com.github.aeddddd.mmceaddition.virtual.TileVirtualParallelHatch;
-import hellfirepvp.modularmachinery.common.block.BlockMachineComponent;
 import net.minecraft.block.material.Material;
 import net.minecraft.block.state.IBlockState;
 import net.minecraft.entity.EntityLivingBase;
@@ -28,7 +27,7 @@ import javax.annotation.Nullable;
  * 放入与机器匹配的机器数据后提供独立乘区并行度。
  * 破坏时仓内机器数据随方块 NBT 保存（与 ME 样板总成一致）。
  */
-public class BlockVirtualParallelHatch extends BlockMachineComponent {
+public class BlockVirtualParallelHatch extends BlockStoredComponent {
 
     public BlockVirtualParallelHatch() {
         super(Material.IRON);
@@ -82,7 +81,8 @@ public class BlockVirtualParallelHatch extends BlockMachineComponent {
     }
 
     @Override
-    public void dropBlockAsItemWithChance(World world, BlockPos pos, IBlockState state, float chance, int fortune) {
+    public void getDrops(net.minecraft.util.NonNullList<ItemStack> drops, net.minecraft.world.IBlockAccess world,
+                         BlockPos pos, IBlockState state, int fortune) {
         // 破坏时把仓内机器数据写进掉落方块的 NBT
         TileEntity tile = world.getTileEntity(pos);
         if (tile instanceof TileVirtualParallelHatch) {
@@ -93,9 +93,9 @@ public class BlockVirtualParallelHatch extends BlockMachineComponent {
                 tag.setTag("data", data.writeToNBT(new NBTTagCompound()));
                 drop.setTagCompound(tag);
             }
-            spawnAsEntity(world, pos, drop);
+            drops.add(drop);
         } else {
-            super.dropBlockAsItemWithChance(world, pos, state, chance, fortune);
+            drops.add(new ItemStack(this));
         }
     }
 

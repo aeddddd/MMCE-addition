@@ -128,6 +128,17 @@ public class ItemMachineData extends Item {
         return tag != null && tag.hasKey(TAG_UPGRADES) && !tag.getCompoundTag(TAG_UPGRADES).isEmpty();
     }
 
+    /** 热路径只遍历升级名，不为每个候选配方复制升级表。返回视图不能用于修改 NBT。 */
+    public static java.util.Set<String> upgradeNames(@Nonnull ItemStack stack) {
+        if (!hasUpgrades(stack)) return java.util.Collections.emptySet();
+        return java.util.Collections.unmodifiableSet(stack.getTagCompound().getCompoundTag(TAG_UPGRADES).getKeySet());
+    }
+
+    static int upgradeCount(ItemStack stack, String name) {
+        NBTTagCompound tag = stack.getTagCompound();
+        return tag == null ? 0 : tag.getCompoundTag(TAG_UPGRADES).getInteger(name);
+    }
+
     /**
      * 清空升级记录与并行度快照（保留机器名与内部存储数量）。
      * 机器数据单独放入合成台进行一次合成即可触发，见 RecipeMachineDataClearUpgrades。

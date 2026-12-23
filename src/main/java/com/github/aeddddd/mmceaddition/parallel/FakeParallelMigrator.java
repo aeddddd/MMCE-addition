@@ -68,14 +68,29 @@ public final class FakeParallelMigrator {
     private static final Map<String, List<Grant>> GRANTS = new ConcurrentHashMap<>();
 
     /** 已完成迁移扫描的机器对象（按身份），保证 /mm reload 重注册时幂等。 */
-    private static final Set<DynamicMachine> MIGRATED = Collections.newSetFromMap(new IdentityHashMap<>());
+    private static final Set<DynamicMachine> MIGRATED = Collections.newSetFromMap(new java.util.WeakHashMap<>());
 
     /**
      * 已成功强制打开配方并行开关的机器对象（按身份）。
      * MMCE 先注册机器、后加载配方（CommonProxy 中 registerMachines 早于 loadRecipeRegistry），
      * 迁移时机器的配方表还是空的，因此配方开关必须在配方加载完成后懒强制。
      */
-    private static final Set<DynamicMachine> FORCED_RECIPES = Collections.newSetFromMap(new IdentityHashMap<>());
+    private static final Set<DynamicMachine> FORCED_RECIPES = Collections.newSetFromMap(new java.util.WeakHashMap<>());
+
+    public static void invalidateReloaded(Collection<DynamicMachine> machines) {
+        synchronized (MIGRATED) {
+            for (DynamicMachine machine : machines) {
+                MIGRATED.remove(machine);
+                GRANTS.remove(machine.getRegistryName().toString());
+            }
+        }
+        invalidateRecipes();
+    }
+
+    /** 仅配方表重建时保留已经从机器提取的元件授权。 */
+    public static void invalidateRecipes() {
+        synchronized (FORCED_RECIPES) { FORCED_RECIPES.clear(); }
+    }
 
     /** AbstractModifierReplacement#modifier 的反射句柄（final 字段，用于整体替换列表）。 */
     private static Field modifierListField;
@@ -162,6 +177,7 @@ public final class FakeParallelMigrator {
                 for (Grant g : grants) {
                     if (controller.hasModifierReplacement(g.modifierName)) {
                         sum += g.parallelism;
+                        if (sum >= MAX_REASONABLE_PARALLEL) return MAX_REASONABLE_PARALLEL;
                     }
                 }
                 return Math.max(1, Math.min(sum, MAX_REASONABLE_PARALLEL));
@@ -172,6 +188,7 @@ public final class FakeParallelMigrator {
                 for (Grant g : grants) {
                     if (controller.hasModifierReplacement(g.modifierName)) {
                         product *= g.parallelism;
+                        if (product >= MAX_REASONABLE_PARALLEL) return MAX_REASONABLE_PARALLEL;
                         any = true;
                     }
                 }

@@ -78,15 +78,16 @@ public final class RecipeOutputSummator {
                 return;
             }
             int parallelism = Math.max(1, active.getParallelism());
+            List<ProcessingComponent<?>> components = allComponents(ctx);
             for (MachineRecipe other : summable) {
                 if (other == activeRecipe) {
                     continue;
                 }
                 try {
-                    if (!inputsPresent(other, ctx)) {
+                    if (!inputsPresent(other, ctx, components)) {
                         continue;
                     }
-                    applyOutputs(other, ctx, parallelism, new ResultChance(RAND.nextLong()));
+                    applyOutputs(other, ctx, parallelism, new ResultChance(RAND.nextLong()), components);
                     if (MMCEAdditionConfig.debugRecipeSummation) {
                         MMCEAddition.LOGGER.info("配方加和: {} 附加产出 {}（并行 x{}）",
                                 activeRecipe.getRegistryName(), other.getRegistryName(), parallelism);
@@ -193,12 +194,12 @@ public final class RecipeOutputSummator {
      * 检查 other 配方的全部不消耗输入是否存在于当前机器仓室中。
      * 在组件副本上做 1x 存在性检查（命中本模组的 Requirement Mixin 不消耗分支），不改动真实库存。
      */
-    private static boolean inputsPresent(MachineRecipe other, RecipeCraftingContext ctx) {
+    private static boolean inputsPresent(MachineRecipe other, RecipeCraftingContext ctx, List<ProcessingComponent<?>> all) {
         for (ComponentRequirement<?, ?> req : other.getCraftingRequirements()) {
             if (req.getActionType() != IOType.INPUT) {
                 continue;
             }
-            List<ProcessingComponent<?>> comps = findValidComponents(ctx, req);
+            List<ProcessingComponent<?>> comps = findValidComponents(ctx, req, all);
             if (comps.isEmpty()) {
                 return false;
             }
@@ -234,12 +235,12 @@ public final class RecipeOutputSummator {
      * 每个输出需求先在组件副本上模拟插入做空间检查，空间不足则跳过该产物（不 void）。
      */
     private static void applyOutputs(MachineRecipe other, RecipeCraftingContext ctx,
-                                     int parallelism, ResultChance chance) {
+                                     int parallelism, ResultChance chance, List<ProcessingComponent<?>> all) {
         for (ComponentRequirement<?, ?> req : other.getCraftingRequirements()) {
             if (req.getActionType() != IOType.OUTPUT) {
                 continue;
             }
-            List<ProcessingComponent<?>> comps = findValidComponents(ctx, req);
+            List<ProcessingComponent<?>> comps = findValidComponents(ctx, req, all);
             if (comps.isEmpty()) {
                 continue;
             }
@@ -284,8 +285,7 @@ public final class RecipeOutputSummator {
     private static volatile boolean reflectInit;
 
     private static List<ProcessingComponent<?>> findValidComponents(RecipeCraftingContext ctx,
-                                                                    ComponentRequirement<?, ?> req) {
-        List<ProcessingComponent<?>> all = allComponents(ctx);
+                                                                    ComponentRequirement<?, ?> req, List<ProcessingComponent<?>> all) {
         if (all.isEmpty()) {
             return Collections.emptyList();
         }
@@ -312,12 +312,9 @@ public final class RecipeOutputSummator {
             Object v = fTypeComponents.get(ctx);
             List<ProcessingComponent<?>> out = new ArrayList<>();
             if (v instanceof Map) {
-                // 2.3.x：Map<Long, Collection<ProcessingComponent<?>>>（按组分桶）
-                for (Object c : ((Map<?, ?>) v).values()) {
-                    if (c instanceof Collection) {
-                        out.addAll((Collection<ProcessingComponent<?>>) c);
-                    }
-                }
+                // 2.3.x 已向每个组加入通用组件。跨组展开会重复计算共享库存并串用其它组的输出仓。
+                Object current = ((Map<?, ?>) v).get(ctx.getGroupId());
+                if (current instanceof Collection) out.addAll((Collection<ProcessingComponent<?>>) current);
             } else if (v instanceof Collection) {
                 // 2.2.2：Collection<ProcessingComponent<?>>
                 out.addAll((Collection<ProcessingComponent<?>>) v);

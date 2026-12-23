@@ -16,6 +16,8 @@ import net.minecraftforge.fml.common.network.simpleimpl.MessageContext;
 public class PktBufferViewClick implements IMessage {
 
     private BlockPos pos;
+    private int windowId;
+    private long revision;
     private int cell;
     private int button;
     private boolean shift;
@@ -23,7 +25,9 @@ public class PktBufferViewClick implements IMessage {
     public PktBufferViewClick() {
     }
 
-    public PktBufferViewClick(BlockPos pos, int cell, int button, boolean shift) {
+    public PktBufferViewClick(BlockPos pos, int windowId, long revision, int cell, int button, boolean shift) {
+        this.windowId = windowId;
+        this.revision = revision;
         this.pos = pos;
         this.cell = cell;
         this.button = button;
@@ -33,6 +37,8 @@ public class PktBufferViewClick implements IMessage {
     @Override
     public void fromBytes(ByteBuf buf) {
         pos = BlockPos.fromLong(buf.readLong());
+        windowId = buf.readInt();
+        revision = buf.readLong();
         cell = buf.readByte();
         button = buf.readByte();
         shift = buf.readBoolean();
@@ -41,6 +47,8 @@ public class PktBufferViewClick implements IMessage {
     @Override
     public void toBytes(ByteBuf buf) {
         buf.writeLong(pos.toLong());
+        buf.writeInt(windowId);
+        buf.writeLong(revision);
         buf.writeByte(cell);
         buf.writeByte(button);
         buf.writeBoolean(shift);
@@ -57,10 +65,12 @@ public class PktBufferViewClick implements IMessage {
                 }
                 ContainerBufferView container = (ContainerBufferView) player.openContainer;
                 // 校验发送者确实打开了该方块的 GUI
-                if (!container.getPos().equals(message.pos)) {
+                if (container.windowId != message.windowId || !container.getPos().equals(message.pos) || !container.canInteractWith(player)) {
                     return;
                 }
-                container.handleCellClick(message.cell, message.button, message.shift, player);
+                container.handleCellClick(message.revision, message.cell, message.button, message.shift, player);
+                container.detectAndSendChanges();
+                player.updateHeldItem();
             });
             return null;
         }

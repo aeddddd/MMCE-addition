@@ -46,9 +46,9 @@ public class PktHatchProfilerToggle implements IMessage {
             EntityPlayerMP player = ctx.getServerHandler().player;
             player.getServerWorld().addScheduledTask(() -> {
                 // 服务端权威校验：全局采样开关只有手持仓室管理工具的玩家才能翻转
-                if (!HatchAdminManager.isHoldingAdminTool(player)) {
+                if (!HatchAdminManager.mayManage(player)) {
                     if (MMCEAdditionConfig.debugHatchAdmin) {
-                        MMCEAddition.LOGGER.info("拒绝仓室采样开关请求：player={} 未手持工具",
+                        MMCEAddition.LOGGER.info("拒绝仓室采样开关请求：player={} 未手持工具或权限不足",
                                 player.getName());
                     }
                     return;
@@ -58,10 +58,11 @@ public class PktHatchProfilerToggle implements IMessage {
                     return;
                 }
                 HatchProfiler.INSTANCE.setEnabled(message.enabled);
+                HatchAdminManager.invalidateScans();
                 player.sendMessage(new TextComponentTranslation(message.enabled
                         ? "message.mmceaddition.hatch_admin.profiler_on"
                         : "message.mmceaddition.hatch_admin.profiler_off"));
-                PacketHandler.INSTANCE.sendTo(PktHatchAdminSync.build(player.getServerWorld(),
+                PacketHandler.INSTANCE.sendTo(PktHatchAdminSync.build(player,
                         HatchType.ALL_MASK, HatchAdminManager.NET_ALL,
                         HatchAdminManager.SORT_TICK_TIME), player);
             });

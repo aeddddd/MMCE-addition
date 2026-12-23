@@ -45,6 +45,9 @@ public abstract class RequirementIngredientArrayMixin {
     protected List<ChancedIngredientStack> ingredients;
 
     @Shadow
+    protected abstract int applyModifierAmount(RecipeCraftingContext context, int count, int min, int max, boolean random);
+
+    @Shadow
     private int doItemIOInternal(List<ProcessingComponent<?>> components, RecipeCraftingContext context,
                                  int maxMultiplier, ResultChance chance) {
         throw new AssertionError("Shadow method");
@@ -93,6 +96,19 @@ public abstract class RequirementIngredientArrayMixin {
         if (mmceaddition$isNonConsumedInput()) {
             cir.setReturnValue(doItemIOInternal(components, context, 1, ResultChance.GUARANTEED) >= 1
                     ? maxParallelism : 0);
+            return;
+        }
+        RequirementIngredientArray req = (RequirementIngredientArray) (Object) this;
+        if (maxParallelism <= 1 || req instanceof RequirementCatalyst || req.isParallelizeUnaffected()) return;
+        int safe = maxParallelism;
+        for (ChancedIngredientStack part : ingredients) {
+            if (part == null) continue;
+            int amount = applyModifierAmount(context, part.count, part.minCount, part.maxCount, false);
+            if (amount > 1) safe = Math.min(safe, Integer.MAX_VALUE / amount);
+        }
+        if (safe < maxParallelism) {
+            cir.setReturnValue(req.getActionType() == IOType.OUTPUT && req.isIgnoreOutputCheck() ? safe
+                    : doItemIOInternal(components, context, safe, ResultChance.GUARANTEED));
         }
     }
 }

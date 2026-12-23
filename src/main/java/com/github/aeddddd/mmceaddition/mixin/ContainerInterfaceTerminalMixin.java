@@ -1,5 +1,8 @@
 package com.github.aeddddd.mmceaddition.mixin;
 
+import com.github.aeddddd.mmceaddition.compat.TerminalPage;
+import net.minecraftforge.items.wrapper.RangedWrapper;
+
 import appeng.api.networking.IGrid;
 import appeng.api.networking.IGridNode;
 import appeng.helpers.DualityInterface;
@@ -26,7 +29,7 @@ import java.util.Objects;
  * 这里用同样的方式注册样板总成：
  * <ul>
  *   <li>{@code regenList} 序列化循环之前（{@code diList.entrySet()} 调用处）：
- *       为每个在线样板总成创建 InvTracker 放入 diList，样板库存直接展示我们自己的 36 槽 patterns。
+ *       每个在线样板总成按页创建 InvTracker，避免客户端固定 36 槽的库存越界。
  *       不能放在 TAIL——原生方法在末尾循环里就把 diList 序列化进 NBT 并填充 byId，
  *       TAIL 注入的条目永远不会被发给客户端（MMCE 的同款注入也在序列化循环之前）；</li>
  *   <li>{@code detectAndSendChanges} 中 MMCE 统计点之后：把样板总成的数量与缺失状态
@@ -95,9 +98,15 @@ public class ContainerInterfaceTerminalMixin {
                 }
                 TileMEPatternAssembly assembly = (TileMEPatternAssembly) gn.getMachine();
                 DualityInterface duality = assembly.getInterfaceDuality();
-                Object tracker = mmceaddition$invTrackerCtor.newInstance(
-                        duality, assembly.getPatterns(), duality.getTermName());
-                this.diList.put(assembly, tracker);
+                String base = duality.getTermName();
+                for (int page = 0; page < TileMEPatternAssembly.PAGES; page++) {
+                    int start = page * TileMEPatternAssembly.PAGE_SIZE;
+                    RangedWrapper inventory = new RangedWrapper(assembly.getPatterns(), start,
+                            start + TileMEPatternAssembly.PAGE_SIZE);
+                    Object tracker = mmceaddition$invTrackerCtor.newInstance(
+                            duality, inventory, TerminalPage.name(base, page));
+                    this.diList.put(TerminalPage.key(assembly, page), tracker);
+                }
                 added++;
             }
             if (added > 0) {
@@ -126,7 +135,7 @@ public class ContainerInterfaceTerminalMixin {
                 if (!gn.isActive()) {
                     continue;
                 }
-                total++;
+                total += TileMEPatternAssembly.PAGES;
                 Object tracker = this.diList.get(gn.getMachine());
                 if (tracker == null) {
                     missing = true;
@@ -134,7 +143,7 @@ public class ContainerInterfaceTerminalMixin {
                 }
                 String shown = (String) mmceaddition$invTrackerNameField.get(tracker);
                 String actual = ((TileMEPatternAssembly) gn.getMachine()).getInterfaceDuality().getTermName();
-                if (!Objects.equals(shown, actual)) {
+                if (!Objects.equals(shown, TerminalPage.name(actual, 0))) {
                     missing = true;
                 }
             }

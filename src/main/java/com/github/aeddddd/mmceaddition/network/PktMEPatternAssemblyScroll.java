@@ -17,24 +17,28 @@ import net.minecraftforge.fml.common.network.simpleimpl.MessageContext;
 public class PktMEPatternAssemblyScroll implements IMessage {
 
     private int offset;
+    private int windowId;
     public BlockPos pos;
 
     public PktMEPatternAssemblyScroll() {
     }
 
-    public PktMEPatternAssemblyScroll(int offset, BlockPos pos) {
+    public PktMEPatternAssemblyScroll(int offset, BlockPos pos, int windowId) {
+        this.windowId = windowId;
         this.offset = offset;
         this.pos = pos;
     }
 
     @Override
     public void fromBytes(ByteBuf buf) {
+        windowId = buf.readInt();
         this.offset = buf.readInt();
         this.pos = new BlockPos(buf.readInt(), buf.readInt(), buf.readInt());
     }
 
     @Override
     public void toBytes(ByteBuf buf) {
+        buf.writeInt(windowId);
         buf.writeInt(offset);
         buf.writeInt(pos.getX());
         buf.writeInt(pos.getY());
@@ -52,7 +56,7 @@ public class PktMEPatternAssemblyScroll implements IMessage {
                     return;
                 }
                 ContainerMEPatternAssembly container = (ContainerMEPatternAssembly) player.openContainer;
-                if (!container.getOwner().getPos().equals(message.pos)) {
+                if (container.windowId != message.windowId || !container.getOwner().getPos().equals(message.pos) || !container.canInteractWith(player)) {
                     return;
                 }
                 TileEntity tile = player.world.getTileEntity(message.pos);

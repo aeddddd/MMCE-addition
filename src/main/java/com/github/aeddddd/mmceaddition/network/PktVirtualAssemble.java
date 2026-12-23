@@ -18,23 +18,27 @@ public class PktVirtualAssemble implements IMessage {
 
     private BlockPos pos;
     private boolean maxRequested;
+    private int windowId;
 
     public PktVirtualAssemble() {
     }
 
-    public PktVirtualAssemble(BlockPos pos, boolean maxRequested) {
+    public PktVirtualAssemble(BlockPos pos, int windowId, boolean maxRequested) {
+        this.windowId = windowId;
         this.pos = pos;
         this.maxRequested = maxRequested;
     }
 
     @Override
     public void fromBytes(ByteBuf buf) {
+        windowId = buf.readInt();
         pos = new BlockPos(buf.readInt(), buf.readInt(), buf.readInt());
         maxRequested = buf.readBoolean();
     }
 
     @Override
     public void toBytes(ByteBuf buf) {
+        buf.writeInt(windowId);
         buf.writeInt(pos.getX());
         buf.writeInt(pos.getY());
         buf.writeInt(pos.getZ());
@@ -47,11 +51,11 @@ public class PktVirtualAssemble implements IMessage {
         public IMessage onMessage(PktVirtualAssemble message, MessageContext ctx) {
             EntityPlayerMP player = ctx.getServerHandler().player;
             player.getServerWorld().addScheduledTask(() -> {
-                if (!(player.openContainer instanceof ContainerVirtualAssembler)) {
+                if (player.isSpectator() || !(player.openContainer instanceof ContainerVirtualAssembler)) {
                     return;
                 }
                 ContainerVirtualAssembler container = (ContainerVirtualAssembler) player.openContainer;
-                if (!container.getOwner().getPos().equals(message.pos)) {
+                if (container.windowId != message.windowId || !container.getOwner().getPos().equals(message.pos) || !container.canInteractWith(player)) {
                     return;
                 }
                 TileEntity tile = player.world.getTileEntity(message.pos);
@@ -62,10 +66,7 @@ public class PktVirtualAssemble implements IMessage {
                 if (machine == null) {
                     return;
                 }
-                int k = message.maxRequested ? container.getOwner().getAssembleCount(machine) : 1;
-                if (k > 0) {
-                    container.getOwner().assemble(machine, k);
-                }
+                container.getOwner().assemble(machine, message.maxRequested ? Integer.MAX_VALUE : 1);
             });
             return null;
         }

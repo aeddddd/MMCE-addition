@@ -20,21 +20,25 @@ import net.minecraftforge.fml.common.network.simpleimpl.MessageContext;
 public class PktBufferViewReturn implements IMessage {
 
     private BlockPos pos;
+    private int windowId;
 
     public PktBufferViewReturn() {
     }
 
-    public PktBufferViewReturn(BlockPos pos) {
+    public PktBufferViewReturn(BlockPos pos, int windowId) {
+        this.windowId = windowId;
         this.pos = pos;
     }
 
     @Override
     public void fromBytes(ByteBuf buf) {
+        windowId = buf.readInt();
         pos = BlockPos.fromLong(buf.readLong());
     }
 
     @Override
     public void toBytes(ByteBuf buf) {
+        buf.writeInt(windowId);
         buf.writeLong(pos.toLong());
     }
 
@@ -44,15 +48,15 @@ public class PktBufferViewReturn implements IMessage {
             EntityPlayerMP player = ctx.getServerHandler().player;
             player.getServerWorld().addScheduledTask(() -> {
                 // 校验发送者确实打开了该方块的缓冲视图 GUI
-                if (!(player.openContainer instanceof ContainerBufferView)) {
+                if (player.isSpectator() || !(player.openContainer instanceof ContainerBufferView)) {
                     return;
                 }
                 ContainerBufferView container = (ContainerBufferView) player.openContainer;
-                if (!container.getPos().equals(message.pos)) {
+                if (container.windowId != message.windowId || !container.getPos().equals(message.pos) || !container.canInteractWith(player)) {
                     return;
                 }
                 TileEntity tile = player.world.getTileEntity(message.pos);
-                if (!(tile instanceof TileInputAssembly)) {
+                if (!(tile instanceof TileInputAssembly) || tile != container.getTile()) {
                     return;
                 }
                 long[] result = ((TileInputAssembly) tile).returnBuffersToAdjacentInterfaces();

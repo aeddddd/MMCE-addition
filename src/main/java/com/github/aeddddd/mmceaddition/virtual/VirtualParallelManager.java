@@ -38,7 +38,38 @@ public final class VirtualParallelManager {
     private static final int MACHINE_CAP_HEDGE = 65536;
 
     /** 已成功强制打开配方并行开关的机器对象（按身份；配方晚于机器加载，需懒重试）。 */
-    private static final Set<DynamicMachine> FORCED_RECIPES = Collections.newSetFromMap(new IdentityHashMap<>());
+    private static final Set<DynamicMachine> FORCED_RECIPES = Collections.newSetFromMap(new java.util.WeakHashMap<>());
+
+    public static void invalidateRecipes() {
+        synchronized (FORCED_RECIPES) { FORCED_RECIPES.clear(); }
+    }
+
+    public static int combine(int base, int factor, int cap) {
+        return factor <= 0 ? base : (int) Math.min((long) base * (1L + factor), Math.max(1, cap));
+    }
+
+    /** 只缓存结构成员。仓内数据每次读取，避免替换机器数据后仍使用旧倍率。 */
+    public static TileVirtualParallelHatch[] findHatches(TileMultiblockMachineController controller) {
+        Set<TileVirtualParallelHatch> found = new java.util.LinkedHashSet<>();
+        Map<?, ?> map = controller.getFoundComponents();
+        if (map != null) for (Map.Entry<?, ?> entry : map.entrySet()) {
+            if (entry.getKey() instanceof TileVirtualParallelHatch) found.add((TileVirtualParallelHatch) entry.getKey());
+            if (entry.getValue() instanceof Map) {
+                for (Object tile : ((Map<?, ?>) entry.getValue()).keySet()) {
+                    if (tile instanceof TileVirtualParallelHatch) found.add((TileVirtualParallelHatch) tile);
+                }
+            }
+        }
+        return found.toArray(new TileVirtualParallelHatch[0]);
+    }
+
+    public static TileVirtualParallelHatch[] hatches(TileMultiblockMachineController controller) {
+        if (controller instanceof com.github.aeddddd.mmceaddition.parallel.IMigratedParallelismHolder) {
+            TileVirtualParallelHatch[] cached = ((com.github.aeddddd.mmceaddition.parallel.IMigratedParallelismHolder) controller).mmceaddition$virtualHatches();
+            if (cached != null) return cached;
+        }
+        return findHatches(controller);
+    }
 
     /** MachineRecipe#parallelized 的反射句柄（MMCE 未提供 setter）。 */
     private static Field recipeParallelizedField;
@@ -88,31 +119,14 @@ public final class VirtualParallelManager {
         if (machine == null || MachineMaterialAnalyzer.isBlacklisted(machine)) {
             return 0;
         }
-        String machineName = machine.getRegistryName().toString();
         int cap = Math.max(1, MMCEAdditionConfig.virtualParallelCap);
         try {
+            TileVirtualParallelHatch[] hatches = hatches(controller);
+            if (hatches.length == 0) return 0;
+            String machineName = machine.getRegistryName().toString();
             long sum = 0;
-            // 版本适配：2.2.2 的 getFoundComponents 是 Map<TileEntity, ProcessingComponent>，
-            // 2.3.x 变为按组分桶的 Map<Long, Map<TileEntity, ProcessingComponent>>。
-            // 统一按通配迭代，遇到嵌套 Map 就下钻一层。
-            Map<?, ?> components = controller.getFoundComponents();
-            if (components == null) {
-                return 0;
-            }
-            for (Map.Entry<?, ?> entry : components.entrySet()) {
-                Object key = entry.getKey();
-                if (key instanceof TileEntity) {
-                    sum += matchParallelism((TileEntity) key, machineName, machine);
-                } else if (entry.getValue() instanceof Map) {
-                    for (Object tile : ((Map<?, ?>) entry.getValue()).keySet()) {
-                        if (tile instanceof TileEntity) {
-                            sum += matchParallelism((TileEntity) tile, machineName, machine);
-                        }
-                        if (sum >= cap) {
-                            return cap;
-                        }
-                    }
-                }
+            for (TileVirtualParallelHatch hatch : hatches) {
+                if (!hatch.isInvalid()) sum += matchParallelism(hatch, machineName, machine);
                 if (sum >= cap) {
                     return cap;
                 }
@@ -146,18 +160,19 @@ public final class VirtualParallelManager {
      * 速度/能耗等其余 modifier 由 {@code DynamicMachineMixin} 每种注入一次。
      */
     public static long effectiveParallelism(DynamicMachine machine, ItemStack data) {
-        java.util.Map<String, Integer> upgrades = ItemMachineData.getUpgrades(data);
-        if (upgrades.isEmpty()) {
-            return ItemMachineData.getCount(data);
-        }
+        if (!ItemMachineData.hasUpgrades(data)) return ItemMachineData.getCount(data);
         long sum = 0;
-        for (java.util.Map.Entry<String, Integer> entry : upgrades.entrySet()) {
-            int parallelism = ItemMachineData.getUpgradeParallelism(data, entry.getKey());
+        for (String name : ItemMachineData.upgradeNames(data)) {
+            int count = ItemMachineData.upgradeCount(data, name);
+            if (count <= 0) continue;
+            int parallelism = ItemMachineData.getUpgradeParallelism(data, name);
             if (parallelism <= 0) {
                 parallelism = com.github.aeddddd.mmceaddition.parallel.FakeParallelMigrator
-                        .parallelismFor(machine, entry.getKey());
+                        .parallelismFor(machine, name);
             }
-            sum += (long) entry.getValue() * parallelism;
+            if (parallelism <= 0) continue;
+            sum += (long) count * parallelism;
+            if (sum >= Integer.MAX_VALUE) return Integer.MAX_VALUE;
         }
         return sum;
     }

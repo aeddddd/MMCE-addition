@@ -16,17 +16,21 @@ import net.minecraftforge.fml.common.network.simpleimpl.MessageContext;
 public class PktMEPatternAssemblyBufferCounts implements IMessage {
 
     private long[] counts;
+    private int windowId;
 
     public PktMEPatternAssemblyBufferCounts() {
     }
 
-    public PktMEPatternAssemblyBufferCounts(long[] counts) {
+    public PktMEPatternAssemblyBufferCounts(int windowId, long[] counts) {
+        this.windowId = windowId;
         this.counts = counts;
     }
 
     @Override
     public void fromBytes(ByteBuf buf) {
-        int len = buf.readByte();
+        windowId = buf.readInt();
+        int len = buf.readUnsignedByte();
+        if (len != ContainerMEPatternAssembly.BUFFER_SLOTS) throw new io.netty.handler.codec.DecoderException("样板窗口大小不符");
         counts = new long[len];
         for (int i = 0; i < len; i++) {
             counts[i] = buf.readLong();
@@ -35,6 +39,7 @@ public class PktMEPatternAssemblyBufferCounts implements IMessage {
 
     @Override
     public void toBytes(ByteBuf buf) {
+        buf.writeInt(windowId);
         buf.writeByte(counts.length);
         for (long count : counts) {
             buf.writeLong(count);
@@ -52,7 +57,7 @@ public class PktMEPatternAssemblyBufferCounts implements IMessage {
                 if (Minecraft.getMinecraft().player.openContainer instanceof ContainerMEPatternAssembly) {
                     ContainerMEPatternAssembly container =
                             (ContainerMEPatternAssembly) Minecraft.getMinecraft().player.openContainer;
-                    container.getBufferHandler().setClientTrueCounts(message.counts);
+                    if (container.windowId == message.windowId) container.getBufferHandler().setClientTrueCounts(message.counts);
                 }
             });
             return null;

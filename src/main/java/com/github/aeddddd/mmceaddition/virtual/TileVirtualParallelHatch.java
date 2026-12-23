@@ -56,20 +56,20 @@ public class TileVirtualParallelHatch extends TileEntity implements MachineCompo
 
     /** 槽内机器数据（maxStackSize=1，数量在 NBT 的 count 中）。 */
     @Nonnull
-    private ItemStack dataStack = ItemStack.EMPTY;
+    private volatile ItemStack dataStack = ItemStack.EMPTY;
 
     /** 结构成型后所属的控制器（用于 GUI 放入校验；并行度计算在控制器侧实时读取）。 */
     @Nullable
-    private TileMultiblockMachineController controller;
+    private volatile TileMultiblockMachineController controller;
 
     @Nonnull
     public ItemStack getDataStack() {
-        return dataStack;
+        return dataStack.copy();
     }
 
     public void setDataStack(@Nonnull ItemStack stack) {
-        this.dataStack = stack;
-        markDirty();
+        this.dataStack = stack.copy();
+        if (world != null && !world.isRemote) markDirty();
     }
 
     /**
@@ -90,7 +90,7 @@ public class TileVirtualParallelHatch extends TileEntity implements MachineCompo
             return true;
         }
         DynamicMachine machine = ctrl.getFoundMachine();
-        return machine != null && machine.getRegistryName().toString().equals(dataMachine);
+        return machine == null || machine.getRegistryName().toString().equals(dataMachine);
     }
 
     /**

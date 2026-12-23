@@ -52,9 +52,9 @@ public class PktHatchAdminRequest implements IMessage {
             EntityPlayerMP player = ctx.getServerHandler().player;
             player.getServerWorld().addScheduledTask(() -> {
                 // 服务端权威校验：只有手持仓室管理工具的玩家才能触发全维度扫描
-                if (!HatchAdminManager.isHoldingAdminTool(player)) {
+                if (!HatchAdminManager.mayManage(player)) {
                     if (MMCEAdditionConfig.debugHatchAdmin) {
-                        MMCEAddition.LOGGER.info("拒绝仓室扫描请求：player={} 未手持工具",
+                        MMCEAddition.LOGGER.info("拒绝仓室扫描请求：player={} 未手持工具或权限不足",
                                 player.getName());
                     }
                     return;
@@ -63,7 +63,7 @@ public class PktHatchAdminRequest implements IMessage {
                 if (!HatchAdminManager.allowRate(player, HatchAdminManager.RATE_SCAN)) {
                     return;
                 }
-                PktHatchAdminSync sync = PktHatchAdminSync.build(player.getServerWorld(),
+                PktHatchAdminSync sync = PktHatchAdminSync.build(player,
                         HatchAdminManager.sanitizeTypeMask(message.typeMask),
                         HatchAdminManager.sanitizeNetFilter(message.netFilter),
                         HatchAdminManager.sanitizeSortBy(message.sortBy));

@@ -4,13 +4,15 @@ import com.github.aeddddd.mmceaddition.tile.TileInputAssembly;
 import com.github.aeddddd.mmceaddition.tile.TileMEOutputAssembly;
 import com.github.aeddddd.mmceaddition.tile.TileMEPatternAssembly;
 import hellfirepvp.modularmachinery.common.crafting.helper.ComponentRequirement;
+import hellfirepvp.modularmachinery.common.crafting.helper.ComponentSelectorTag;
 import hellfirepvp.modularmachinery.common.crafting.helper.ProcessingComponent;
 import hellfirepvp.modularmachinery.common.crafting.helper.RecipeCraftingContext;
 import hellfirepvp.modularmachinery.common.crafting.helper.RequirementComponents;
+import hellfirepvp.modularmachinery.common.crafting.requirement.RequirementCatalyst;
 import org.spongepowered.asm.mixin.Mixin;
+import org.spongepowered.asm.mixin.Unique;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
-import org.spongepowered.asm.mixin.injection.ModifyVariable;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 
@@ -18,6 +20,7 @@ import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
 
@@ -29,23 +32,16 @@ import java.util.Map;
  * 单个 Tile 只能对应一个组件。我们在上下文装配组件时：
  * <ul>
  *   <li>把样板总成的单个物品输入组件展开为"物品输入、物品输出、流体输入、流体输出、
- *       能源输入"五个独立组件；</li>
+ *       能源输入、能源输出"及可用的网络资源组件；</li>
  *   <li>把输出总成仓的标记组件展开为"物品输出、流体输出、能源输入、能源输出"
  *       四个独立组件。</li>
  * </ul>
  * <p>
- * 版本兼容（编译期对齐 2.3.2，同一套处理器同时覆盖 2.2.2 与 2.3.x 两条路径）：
- * <ul>
- *   <li>2.2.2：{@code updateComponents(Collection)} —— 见
- *       {@link #mmceaddition$expandComponentsLegacy}；</li>
- *   <li>2.3.x：{@code updateComponents(Map)} 且组件按组分桶 —— 见
- *       {@link #mmceaddition$expandComponentsGrouped}（反射读取 typeComponents）；</li>
- *   <li>两个处理器都用 {@code require = 0} 并限定完整方法描述符，
- *       目标不存在时静默跳过，互不干扰。</li>
- * </ul>
+ * 在两个版本共用的 updateRequirementComponents 入口读取 typeComponents，
+ * 兼容 2.2.2 的平面 Collection 和 2.3.x 按组分桶的 Map。
  */
 @Mixin(value = RecipeCraftingContext.class, remap = false)
-public class RecipeCraftingContextMixin {
+public class RecipeCraftingContextMixin implements com.github.aeddddd.mmceaddition.search.PatternContext {
 
     // ==================== 并行门槛（两个版本通用） ====================
 
@@ -78,91 +74,137 @@ public class RecipeCraftingContextMixin {
 
     private static Method mmceaddition$mGetCurrentComponents;
     private static Field mmceaddition$fRequirementComponents;
-    private static boolean mmceaddition$srcInit;
+    private static volatile boolean mmceaddition$srcInit;
+    private static volatile Field mmceaddition$typeComponents;
+    private static final java.util.concurrent.atomic.AtomicBoolean mmceaddition$warned = new java.util.concurrent.atomic.AtomicBoolean();
+
+    private static void mmceaddition$warn(Throwable cause) {
+        if (mmceaddition$warned.compareAndSet(false, true)) {
+            com.github.aeddddd.mmceaddition.MMCEAddition.LOGGER.warn("MMCE 配方组件读取失败，请检查当前版本的字段和方法签名", cause);
+        }
+    }
 
     @SuppressWarnings("unchecked")
     private List<RequirementComponents> mmceaddition$currentComponents() {
         try {
             if (!mmceaddition$srcInit) {
-                mmceaddition$srcInit = true;
                 Class<?> c = RecipeCraftingContext.class;
                 try {
                     mmceaddition$mGetCurrentComponents = c.getMethod("getCurrentComponents");
                 } catch (NoSuchMethodException e) {
-                    mmceaddition$fRequirementComponents = c.getDeclaredField("requirementComponents");
-                    mmceaddition$fRequirementComponents.setAccessible(true);
+                    Field field = c.getDeclaredField("requirementComponents");
+                    field.setAccessible(true);
+                    mmceaddition$fRequirementComponents = field;
                 }
+                mmceaddition$srcInit = true;
             }
             if (mmceaddition$mGetCurrentComponents != null) {
                 return (List<RequirementComponents>) mmceaddition$mGetCurrentComponents.invoke(this);
             }
             return (List<RequirementComponents>) mmceaddition$fRequirementComponents.get(this);
-        } catch (Throwable t) {
+        } catch (ReflectiveOperationException | RuntimeException t) {
+            mmceaddition$warn(t);
             return null;
         }
     }
 
-    // ==================== 五组件展开：2.2.2（Collection 签名） ====================
+    // 普通机器无样板总成时不分配表。同一总成可能出现在多个组件组中。
+    @Unique private Map<TileMEPatternAssembly, TileMEPatternAssembly.RecipeIO> mmceaddition$patternIO;
+    @Unique private boolean mmceaddition$running;
 
-    @ModifyVariable(
-            method = "updateComponents(Ljava/util/Collection;)V",
-            at = @At("HEAD"),
-            argsOnly = true,
-            remap = false,
-            require = 0
-    )
-    private Collection<ProcessingComponent<?>> mmceaddition$expandComponentsLegacy(Collection<ProcessingComponent<?>> components) {
-        List<ProcessingComponent<?>> result = null;
-
-        for (ProcessingComponent<?> pc : components) {
-            if (pc.getComponent() instanceof TileMEPatternAssembly.PatternAssemblyItemInputBus) {
-                TileMEPatternAssembly assembly = ((TileMEPatternAssembly.PatternAssemblyItemInputBus) pc.getComponent()).getAssembly();
-                if (result == null) {
-                    result = new ArrayList<>(components);
-                }
-                // 移除原来的单个输入组件，替换为独立组件（含网络 RF 能源输入/输出与网络资源输入）
-                result.remove(pc);
-                result.add(assembly.createItemInputProcessingComponent());
-                result.add(assembly.createItemOutputProcessingComponent());
-                result.add(assembly.createFluidInputProcessingComponent());
-                result.add(assembly.createFluidOutputProcessingComponent());
-                result.add(assembly.createEnergyInputProcessingComponent());
-                result.add(assembly.createEnergyOutputProcessingComponent());
-                mmceaddition$addNetworkResourceComponents(result, assembly);
-            } else if (pc.getComponent() instanceof TileMEOutputAssembly.OutputAssemblyItemOutputBus) {
-                TileMEOutputAssembly assembly = ((TileMEOutputAssembly.OutputAssemblyItemOutputBus) pc.getComponent()).getAssembly();
-                if (result == null) {
-                    result = new ArrayList<>(components);
-                }
-                // 移除标记组件，展开为物品输出、流体输出、能源输入、能源输出及网络资源输入组件
-                result.remove(pc);
-                result.add(assembly.createItemOutputProcessingComponent());
-                result.add(assembly.createFluidOutputProcessingComponent());
-                result.add(assembly.createEnergyInputProcessingComponent());
-                result.add(assembly.createEnergyOutputProcessingComponent());
-                mmceaddition$addNetworkResourceComponents(result, assembly);
-            } else if (pc.getComponent() instanceof TileInputAssembly.InputAssemblyItemInputBus) {
-                TileInputAssembly assembly = ((TileInputAssembly.InputAssemblyItemInputBus) pc.getComponent()).getAssembly();
-                if (result == null) {
-                    result = new ArrayList<>(components);
-                }
-                // 移除标记组件，展开为物品输入、流体输入两个独立组件
-                result.remove(pc);
-                result.add(assembly.createItemInputProcessingComponent());
-                result.add(assembly.createFluidInputProcessingComponent());
-            }
-        }
-
-        return result == null ? components : result;
+    @Inject(method = "canRestartCrafting()Lhellfirepvp/modularmachinery/common/crafting/helper/RecipeCraftingContext$CraftingCheckResult;",
+            at = @At("HEAD"), cancellable = true)
+    private void mmceaddition$rotate(CallbackInfoReturnable<RecipeCraftingContext.CraftingCheckResult> cir) {
+        if (mmceaddition$patternIO == null || mmceaddition$patternIO.size() != 1
+                || !com.github.aeddddd.mmceaddition.config.MMCEAdditionConfig.enablePatternRouting
+                || !com.github.aeddddd.mmceaddition.config.MMCEAdditionConfig.enableRecipeInputIndex) return;
+        TileMEPatternAssembly tile = mmceaddition$patternIO.keySet().iterator().next();
+        if (!tile.routing.shouldYield(tile.getSlots())) return;
+        RecipeCraftingContext ctx = (RecipeCraftingContext) (Object) this;
+        ctx.getMachineController().setSearchRecipeImmediately(true);
+        RecipeCraftingContext.CraftingCheckResult result = new RecipeCraftingContext.CraftingCheckResult();
+        result.addError("gui.mepatternassembly.rotate");
+        cir.setReturnValue(result);
     }
 
-    // ==================== 五组件展开：2.3.x（Map 签名 + 分组组件表） ====================
+    @Override
+    public boolean mmceaddition$select(TileMEPatternAssembly assembly, int index) {
+        if (mmceaddition$patternIO == null) return false;
+        TileMEPatternAssembly.RecipeIO io = mmceaddition$patternIO.get(assembly);
+        return io != null && io.bind(index);
+    }
+
+    @Inject(method = {"canStartCrafting()Lhellfirepvp/modularmachinery/common/crafting/helper/RecipeCraftingContext$CraftingCheckResult;",
+            "canRestartCrafting()Lhellfirepvp/modularmachinery/common/crafting/helper/RecipeCraftingContext$CraftingCheckResult;"},
+            at = @At("RETURN"))
+    private void mmceaddition$checked(CallbackInfoReturnable<RecipeCraftingContext.CraftingCheckResult> cir) {
+        if (mmceaddition$patternIO != null && !cir.getReturnValue().isSuccess()) {
+            mmceaddition$record(cir.getReturnValue().getFirstErrorMessage("gui.mepatternassembly.failed"), false);
+        }
+    }
+
+    @Inject(method = "startCrafting(J)V", at = @At("RETURN"))
+    private void mmceaddition$started(long seed, CallbackInfo ci) {
+        if (mmceaddition$patternIO != null && !mmceaddition$running) {
+            mmceaddition$running = true;
+            mmceaddition$record("", true);
+        }
+    }
+
+    @Inject(method = "finishCrafting(J)V", at = @At("RETURN"))
+    private void mmceaddition$finished(long seed, CallbackInfo ci) {
+        mmceaddition$stop();
+    }
+
+    @Unique
+    private void mmceaddition$stop() {
+        if (!mmceaddition$running || mmceaddition$patternIO == null) return;
+        mmceaddition$running = false;
+        for (Map.Entry<TileMEPatternAssembly, TileMEPatternAssembly.RecipeIO> entry : mmceaddition$patternIO.entrySet()) {
+            int i = entry.getValue().resolvedSlot();
+            if (i >= 0) entry.getKey().routing.finish(i);
+        }
+    }
+
+    @Unique
+    private void mmceaddition$record(String error, boolean started) {
+        RecipeCraftingContext ctx = (RecipeCraftingContext) (Object) this;
+        for (Map.Entry<TileMEPatternAssembly, TileMEPatternAssembly.RecipeIO> e : mmceaddition$patternIO.entrySet()) {
+            int slot = e.getValue().resolvedSlot();
+            if (slot >= 0) e.getKey().routing.record(slot, ctx.getParentRecipe(),
+                    error, ctx.getActiveRecipe().getParallelism(), started, ctx.getActiveRecipe().getMaxParallelism());
+        }
+    }
+
+    @Inject(method = {"init", "resetAll"}, at = @At("HEAD"))
+    private void mmceaddition$releaseAssemblies(CallbackInfoReturnable<RecipeCraftingContext> cir) {
+        mmceaddition$stop();
+        mmceaddition$patternIO = null;
+    }
+
+    // 普通和工厂线程连做同一配方都会调用 reset，组件本身仍在使用。
+    @Inject(method = "reset", at = @At("HEAD"))
+    private void mmceaddition$restartAssemblies(CallbackInfoReturnable<RecipeCraftingContext> cir) {
+        mmceaddition$stop();
+        if (mmceaddition$patternIO != null) {
+            for (TileMEPatternAssembly.RecipeIO io : mmceaddition$patternIO.values()) io.reset();
+        }
+    }
+
+    @Inject(method = "getCopiedRequirementComponents", at = @At("RETURN"), cancellable = true)
+    private static void mmceaddition$catalysts(RecipeCraftingContext.ReqCompMap regular,
+                                               RecipeCraftingContext.TaggedReqCompMap tagged,
+                                               ComponentRequirement<?, ?> requirement, List<ProcessingComponent<?>> components,
+                                               CallbackInfoReturnable<List<ProcessingComponent<?>>> cir) {
+        if (requirement instanceof RequirementCatalyst) {
+            cir.setReturnValue(TileMEPatternAssembly.RecipeIO.catalystView(components, cir.getReturnValue()));
+        }
+    }
 
     /**
      * 2.3.x 的 updateComponents 接收按组分桶的 Map，并物化成私有字段
      * {@code typeComponents: Map<Long, Collection<ProcessingComponent<?>>>}。
-     * 单个 Tile 在桶里仍然只有一个组件，这里把其余组件反射追加进同一个桶
-     * （保留原标记组件；幂等，重复调用不产生重复项）。
+     * 单个 Tile 在桶里仍然只有一个组件，展开时复制桶，控制器继续持有原始组件。
      * <p>
      * 注入点必须是 {@code updateRequirementComponents} 的 HEAD 而不是
      * {@code updateComponents} 的 TAIL：2.3.x 的 updateComponents 在 return 前
@@ -171,125 +213,98 @@ public class RecipeCraftingContextMixin {
      * 需求侧永远看不到展开后的组件（实测失效）。
      * updateRequirementComponents 也会被其他路径调用，故处理器保持幂等。
      */
-    @Inject(method = "updateRequirementComponents()V", at = @At("HEAD"), remap = false, require = 0)
+    @Inject(method = "updateRequirementComponents()V", at = @At("HEAD"), remap = false)
+    @SuppressWarnings("unchecked")
     private void mmceaddition$expandComponentsGrouped(CallbackInfo ci) {
         try {
-            Field f = RecipeCraftingContext.class.getDeclaredField("typeComponents");
-            f.setAccessible(true);
+            Field f = mmceaddition$typeComponents;
+            if (f == null) {
+                f = RecipeCraftingContext.class.getDeclaredField("typeComponents");
+                f.setAccessible(true);
+                mmceaddition$typeComponents = f;
+            }
             Object tc = f.get(this);
-            if (!(tc instanceof Map)) {
-                return;
-            }
-            @SuppressWarnings("unchecked")
-            Map<Object, Object> groups = (Map<Object, Object>) tc;
-            for (Map.Entry<Object, Object> entry : groups.entrySet()) {
-                if (!(entry.getValue() instanceof Collection)) {
-                    continue;
-                }
-                @SuppressWarnings("unchecked")
-                Collection<ProcessingComponent<?>> group = (Collection<ProcessingComponent<?>>) entry.getValue();
-                List<ProcessingComponent<?>> expanded = null;
-                for (ProcessingComponent<?> pc : group) {
-                    if (pc.getComponent() instanceof TileMEPatternAssembly.PatternAssemblyItemInputBus) {
-                        TileMEPatternAssembly assembly =
-                                ((TileMEPatternAssembly.PatternAssemblyItemInputBus) pc.getComponent()).getAssembly();
-                        if (expanded == null) {
-                            expanded = new ArrayList<>(group);
-                        }
-                        if (mmceaddition$alreadyExpanded(expanded, assembly)) {
-                            continue;
-                        }
-                        expanded.add(assembly.createItemOutputProcessingComponent());
-                        expanded.add(assembly.createFluidInputProcessingComponent());
-                        expanded.add(assembly.createFluidOutputProcessingComponent());
-                        expanded.add(assembly.createEnergyInputProcessingComponent());
-                        expanded.add(assembly.createEnergyOutputProcessingComponent());
-                        mmceaddition$addNetworkResourceComponents(expanded, assembly);
-                    } else if (pc.getComponent() instanceof TileMEOutputAssembly.OutputAssemblyItemOutputBus) {
-                        TileMEOutputAssembly assembly =
-                                ((TileMEOutputAssembly.OutputAssemblyItemOutputBus) pc.getComponent()).getAssembly();
-                        if (expanded == null) {
-                            expanded = new ArrayList<>(group);
-                        }
-                        if (mmceaddition$alreadyExpandedOutput(expanded, assembly)) {
-                            continue;
-                        }
-                        // 标记组件本身就是物品输出组件，保留在桶中；追加其余组件
-                        expanded.add(assembly.createFluidOutputProcessingComponent());
-                        expanded.add(assembly.createEnergyInputProcessingComponent());
-                        expanded.add(assembly.createEnergyOutputProcessingComponent());
-                        mmceaddition$addNetworkResourceComponents(expanded, assembly);
-                    } else if (pc.getComponent() instanceof TileInputAssembly.InputAssemblyItemInputBus) {
-                        TileInputAssembly assembly =
-                                ((TileInputAssembly.InputAssemblyItemInputBus) pc.getComponent()).getAssembly();
-                        if (expanded == null) {
-                            expanded = new ArrayList<>(group);
-                        }
-                        if (mmceaddition$alreadyExpandedInput(expanded, assembly)) {
-                            continue;
-                        }
-                        // 标记组件本身就是物品输入组件，保留在桶中；追加流体输入组件
-                        expanded.add(assembly.createFluidInputProcessingComponent());
-                    }
-                }
-                if (expanded != null) {
-                    groups.put(entry.getKey(), expanded);
+            if (tc instanceof Collection) {
+                List<ProcessingComponent<?>> expanded = mmceaddition$expand((Collection<ProcessingComponent<?>>) tc);
+                if (expanded != null) f.set(this, expanded);
+            } else if (tc instanceof Map) {
+                Map<Long, Collection<ProcessingComponent<?>>> groups = (Map<Long, Collection<ProcessingComponent<?>>>) tc;
+                for (Map.Entry<Long, Collection<ProcessingComponent<?>>> entry : groups.entrySet()) {
+                    List<ProcessingComponent<?>> expanded = mmceaddition$expand(entry.getValue());
+                    if (expanded != null) groups.put(entry.getKey(), expanded);
                 }
             }
-        } catch (Throwable ignored) {
-            // 反射失败 = 非 2.3.x 结构，legacy 处理器已覆盖
+        } catch (ReflectiveOperationException | RuntimeException | LinkageError e) {
+            mmceaddition$warn(e);
         }
     }
 
-    private boolean mmceaddition$alreadyExpanded(List<ProcessingComponent<?>> list, TileMEPatternAssembly assembly) {
-        for (ProcessingComponent<?> q : list) {
-            if (q.getComponent() instanceof TileMEPatternAssembly.PatternAssemblyItemOutputBus
-                    && ((TileMEPatternAssembly.PatternAssemblyItemOutputBus) q.getComponent()).getAssembly() == assembly) {
-                return true;
+    private List<ProcessingComponent<?>> mmceaddition$expand(Collection<ProcessingComponent<?>> group) {
+        List<ProcessingComponent<?>> expanded = null;
+        java.util.Set<Object> seen = null;
+        int index = -1;
+        for (ProcessingComponent<?> pc : group) {
+            index++;
+            Object component = pc.getComponent();
+            if (!(component instanceof TileMEPatternAssembly.PatternAssemblyItemInputBus)
+                    && !(component instanceof TileMEOutputAssembly.OutputAssemblyItemOutputBus)
+                    && !(component instanceof TileInputAssembly.InputAssemblyItemInputBus)) continue;
+            if (seen == null) seen = mmceaddition$expandedTiles(group);
+            if (component instanceof TileMEPatternAssembly.PatternAssemblyItemInputBus) {
+                TileMEPatternAssembly assembly = ((TileMEPatternAssembly.PatternAssemblyItemInputBus) component).getAssembly();
+                if (!seen.add(assembly)) continue;
+                if (expanded == null) expanded = new ArrayList<>(group);
+                if (mmceaddition$patternIO == null) mmceaddition$patternIO = new IdentityHashMap<>();
+                TileMEPatternAssembly.RecipeIO io = mmceaddition$patternIO.get(assembly);
+                if (io == null) {
+                    io = assembly.bindRecipe(((RecipeCraftingContext) (Object) this).getParentRecipe());
+                    mmceaddition$patternIO.put(assembly, io);
+                }
+                io.expand(assembly, index, expanded);
+                mmceaddition$add(expanded, assembly.createEnergyInputProcessingComponent(), pc.getTag());
+                mmceaddition$add(expanded, assembly.createEnergyOutputProcessingComponent(), pc.getTag());
+                mmceaddition$add(expanded, assembly.createManaInputProcessingComponent(), pc.getTag());
+                mmceaddition$add(expanded, assembly.createStarlightInputProcessingComponent(), pc.getTag());
+                mmceaddition$add(expanded, assembly.createAspectInputProcessingComponent(), pc.getTag());
+            } else if (component instanceof TileMEOutputAssembly.OutputAssemblyItemOutputBus) {
+                TileMEOutputAssembly assembly = ((TileMEOutputAssembly.OutputAssemblyItemOutputBus) component).getAssembly();
+                if (!seen.add(assembly)) continue;
+                if (expanded == null) expanded = new ArrayList<>(group);
+                mmceaddition$add(expanded, assembly.createFluidOutputProcessingComponent(), pc.getTag());
+                mmceaddition$add(expanded, assembly.createEnergyInputProcessingComponent(), pc.getTag());
+                mmceaddition$add(expanded, assembly.createEnergyOutputProcessingComponent(), pc.getTag());
+                mmceaddition$add(expanded, assembly.createManaInputProcessingComponent(), pc.getTag());
+                mmceaddition$add(expanded, assembly.createStarlightInputProcessingComponent(), pc.getTag());
+                mmceaddition$add(expanded, assembly.createAspectInputProcessingComponent(), pc.getTag());
+            } else {
+                TileInputAssembly assembly = ((TileInputAssembly.InputAssemblyItemInputBus) component).getAssembly();
+                if (!seen.add(assembly)) continue;
+                if (expanded == null) expanded = new ArrayList<>(group);
+                mmceaddition$add(expanded, assembly.createFluidInputProcessingComponent(), pc.getTag());
             }
         }
-        return false;
+        return expanded;
     }
 
-    private boolean mmceaddition$alreadyExpandedOutput(List<ProcessingComponent<?>> list, TileMEOutputAssembly assembly) {
+    private static java.util.Set<Object> mmceaddition$expandedTiles(Collection<ProcessingComponent<?>> list) {
+        java.util.Set<Object> seen = java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<>());
         for (ProcessingComponent<?> q : list) {
-            if (q.getComponent() instanceof TileMEOutputAssembly.OutputAssemblyFluidOutputHatch
-                    && ((TileMEOutputAssembly.OutputAssemblyFluidOutputHatch) q.getComponent()).getAssembly() == assembly) {
-                return true;
+            Object component = q.getComponent();
+            if (component instanceof TileMEPatternAssembly.PatternAssemblyItemOutputBus) {
+                seen.add(((TileMEPatternAssembly.PatternAssemblyItemOutputBus) component).getAssembly());
+            } else if (component instanceof TileMEOutputAssembly.OutputAssemblyFluidOutputHatch) {
+                seen.add(((TileMEOutputAssembly.OutputAssemblyFluidOutputHatch) component).getAssembly());
+            } else if (component instanceof TileInputAssembly.InputAssemblyFluidInputHatch) {
+                seen.add(((TileInputAssembly.InputAssemblyFluidInputHatch) component).getAssembly());
             }
         }
-        return false;
+        return seen;
     }
 
-    private boolean mmceaddition$alreadyExpandedInput(List<ProcessingComponent<?>> list, TileInputAssembly assembly) {
-        for (ProcessingComponent<?> q : list) {
-            if (q.getComponent() instanceof TileInputAssembly.InputAssemblyFluidInputHatch
-                    && ((TileInputAssembly.InputAssemblyFluidInputHatch) q.getComponent()).getAssembly() == assembly) {
-                return true;
-            }
-        }
-        return false;
-    }
-
-    /**
-     * 追加网络资源输入组件（魔力/星能/源质），对应 mod 或网络 API 不可用时
-     * 工厂返回 null，跳过即可。
-     */
-    private void mmceaddition$addNetworkResourceComponents(List<ProcessingComponent<?>> list, TileMEPatternAssembly assembly) {
-        mmceaddition$addIfPresent(list, assembly.createManaInputProcessingComponent());
-        mmceaddition$addIfPresent(list, assembly.createStarlightInputProcessingComponent());
-        mmceaddition$addIfPresent(list, assembly.createAspectInputProcessingComponent());
-    }
-
-    private void mmceaddition$addNetworkResourceComponents(List<ProcessingComponent<?>> list, TileMEOutputAssembly assembly) {
-        mmceaddition$addIfPresent(list, assembly.createManaInputProcessingComponent());
-        mmceaddition$addIfPresent(list, assembly.createStarlightInputProcessingComponent());
-        mmceaddition$addIfPresent(list, assembly.createAspectInputProcessingComponent());
-    }
-
-    private void mmceaddition$addIfPresent(List<ProcessingComponent<?>> list, ProcessingComponent<?> component) {
-        if (component != null) {
-            list.add(component);
-        }
+    /** 同一结构位置的附加组件继承原选择标签。无标签时直接复用组件模板。 */
+    private static <T> void mmceaddition$add(List<ProcessingComponent<?>> list, ProcessingComponent<T> component,
+                                             ComponentSelectorTag tag) {
+        if (component == null) return;
+        list.add(tag == null ? component : new ProcessingComponent<>(component.getComponent(), component.getProvidedComponent(), tag));
     }
 }

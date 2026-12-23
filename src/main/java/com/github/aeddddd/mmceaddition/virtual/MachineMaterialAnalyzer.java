@@ -42,7 +42,7 @@ import java.util.WeakHashMap;
  * </ul>
  * 同时提取机器的单方块升级定义（{@code modifiers} 块）：每个升级占据一个结构位置，
  * 装配时缓存槽中的升级方块会按"替换式"自动顶替该位置的基础材料并记录进机器数据。
- * 机器 JSON 重载（/mm reload）后机器对象被重建，缓存按对象身份失效。
+ * 机器 JSON 重载（/mm reload）后由 MachineRegistryMixin 主动使缓存失效。
  */
 public final class MachineMaterialAnalyzer {
 
@@ -79,8 +79,14 @@ public final class MachineMaterialAnalyzer {
         private final String displayName;
         private final List<ItemStack> candidates;
         private final int baseGroupIndex;
+        final BlockPos position;
 
         public UpgradeInfo(String modifierName, String displayName, List<ItemStack> candidates, int baseGroupIndex) {
+            this(modifierName, displayName, candidates, baseGroupIndex, null);
+        }
+
+        UpgradeInfo(String modifierName, String displayName, List<ItemStack> candidates, int baseGroupIndex, BlockPos position) {
+            this.position = position;
             this.modifierName = modifierName;
             this.displayName = displayName;
             this.candidates = candidates;
@@ -111,28 +117,13 @@ public final class MachineMaterialAnalyzer {
         }
     }
 
-    /**
-     * 候选匹配（逐级放宽）：
-     * <ol>
-     *   <li>物品+meta+NBT 精确匹配</li>
-     *   <li>物品+meta 匹配（忽略 NBT，结构候选不含 NBT，玩家物品可能附带）</li>
-     *   <li>仅物品匹配（忽略 meta 与 NBT，兼容 damageDropped 与物品形态 meta 不一致的方块）</li>
-     * </ol>
-     */
+    /** 有子类型的方块按实际掉落的 meta 区分；仅显式通配符允许跨档。 */
     private static boolean candidatesAccept(@Nonnull List<ItemStack> candidates, @Nonnull ItemStack stack) {
-        ItemVariant variant = new ItemVariant(stack);
         for (ItemStack candidate : candidates) {
-            if (new ItemVariant(candidate).equals(variant)) {
-                return true;
-            }
-        }
-        for (ItemStack candidate : candidates) {
-            if (candidate.getItem() == stack.getItem() && candidate.getMetadata() == stack.getMetadata()) {
-                return true;
-            }
-        }
-        for (ItemStack candidate : candidates) {
-            if (candidate.getItem() == stack.getItem()) {
+            if (candidate.getItem() == stack.getItem()
+                    && (!candidate.getHasSubtypes() || candidate.getMetadata() == stack.getMetadata()
+                    || candidate.getMetadata() == net.minecraftforge.oredict.OreDictionary.WILDCARD_VALUE)
+                    && (!candidate.hasTagCompound() || ItemStack.areItemStackTagsEqual(candidate, stack))) {
                 return true;
             }
         }
@@ -143,6 +134,18 @@ public final class MachineMaterialAnalyzer {
     private static final Map<DynamicMachine, List<IngredientGroup>> CACHE = new WeakHashMap<>();
     /** 机器对象身份 → 升级定义缓存。 */
     private static final Map<DynamicMachine, List<UpgradeInfo>> UPGRADE_CACHE = new WeakHashMap<>();
+    private static volatile long generation;
+
+    public static long generation() { return generation; }
+
+    /** MMCE 更新同名机器时对原对象执行 mergeFrom，弱引用键不会自动失效。 */
+    public static void invalidateAll() {
+        synchronized (CACHE) {
+            CACHE.clear();
+            UPGRADE_CACHE.clear();
+            generation++;
+        }
+    }
 
     private MachineMaterialAnalyzer() {
     }
@@ -151,6 +154,7 @@ public final class MachineMaterialAnalyzer {
      * 判断该机器是否被虚拟并行黑名单屏蔽（黑名单机器不可生成机器数据）。
      */
     public static boolean isBlacklisted(@Nonnull DynamicMachine machine) {
+        if (MMCEAdditionConfig.virtualParallelMachineBlacklist.length == 0) return false;
         String fullName = machine.getRegistryName().toString();
         String path = machine.getRegistryName().getPath();
         for (String entry : MMCEAdditionConfig.virtualParallelMachineBlacklist) {
@@ -305,7 +309,7 @@ public final class MachineMaterialAnalyzer {
                 String display = rep.getDescriptionLines() != null && !rep.getDescriptionLines().isEmpty()
                         ? rep.getDescriptionLines().get(0) : rep.getModifierName();
                 upgrades.add(new UpgradeInfo(rep.getModifierName(), display,
-                        new ArrayList<>(candidates.values()), baseGroup));
+                        new ArrayList<>(candidates.values()), baseGroup, rep.getPos()));
             }
         }
         result.upgrades = Collections.unmodifiableList(upgrades);

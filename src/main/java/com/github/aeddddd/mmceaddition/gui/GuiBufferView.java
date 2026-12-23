@@ -68,7 +68,7 @@ public class GuiBufferView extends GuiContainer {
     public void initGui() {
         super.initGui();
         if (tile instanceof TileInputAssembly) {
-            returnButton = new GuiButton(0, guiLeft + 102, guiTop + 91, 84, 14,
+            returnButton = new GuiButton(0, guiLeft + 68, guiTop + 90, 118, 14,
                     I18n.format("gui.bufferview.return"));
             buttonList.add(returnButton);
         }
@@ -77,7 +77,7 @@ public class GuiBufferView extends GuiContainer {
     @Override
     protected void actionPerformed(GuiButton button) {
         if (button == returnButton) {
-            PacketHandler.INSTANCE.sendToServer(new PktBufferViewReturn(container2.getPos()));
+            PacketHandler.INSTANCE.sendToServer(new PktBufferViewReturn(container2.getPos(), container2.windowId));
         }
     }
 
@@ -148,9 +148,12 @@ public class GuiBufferView extends GuiContainer {
     }
 
     private void drawFluidIcon(int x, int y, Entry entry) {
-        TextureAtlasSprite sprite = mc.getTextureMapBlocks().getAtlasSprite(entry.fluid.getStill().toString());
+        FluidStack sample = entry.variant.stack(1);
+        ResourceLocation still = entry.fluid.getStill(sample);
+        if (still == null) return;
+        TextureAtlasSprite sprite = mc.getTextureMapBlocks().getAtlasSprite(still.toString());
         mc.getTextureManager().bindTexture(TextureMap.LOCATION_BLOCKS_TEXTURE);
-        int color = entry.fluid.getColor();
+        int color = entry.fluid.getColor(sample);
         GlStateManager.color(((color >> 16) & 0xFF) / 255.0F, ((color >> 8) & 0xFF) / 255.0F,
                 (color & 0xFF) / 255.0F, 1.0F);
         drawTexturedModalRect(x, y, sprite, 16, 16);
@@ -190,7 +193,9 @@ public class GuiBufferView extends GuiContainer {
             drawHoveringText(tooltip, mouseX, mouseY);
         } else {
             java.util.List<String> tooltip = new java.util.ArrayList<>();
-            tooltip.add(entry.fluid.getLocalizedName(new FluidStack(entry.fluid, 1)));
+            FluidStack fluid = entry.variant.stack(1);
+            tooltip.add(entry.fluid.getLocalizedName(fluid));
+            if (fluid.tag != null) tooltip.add(fontRenderer.trimStringToWidth("§7" + fluid.tag, 220));
             tooltip.add(I18n.format("gui.mepatternassembly.fluidcount", entry.amount));
             tooltip.add(I18n.format("gui.bufferview.fluid_hint"));
             drawHoveringText(tooltip, mouseX, mouseY);
@@ -198,7 +203,8 @@ public class GuiBufferView extends GuiContainer {
     }
 
     /** 命中检测：返回网格格号，未命中返回 -1。 */
-    private static int cellAt(int relX, int relY) {
+    static int cellAt(int relX, int relY) {
+        if (relX < GRID_X - 1 || relY < GRID_Y - 1) return -1;
         int col = (relX - (GRID_X - 1)) / 18;
         int row = (relY - (GRID_Y - 1)) / 18;
         if (col < 0 || col >= ContainerBufferView.COLS || row < 0 || row >= ContainerBufferView.ROWS) {
@@ -215,6 +221,7 @@ public class GuiBufferView extends GuiContainer {
         // 滚动条：按下开始拖动
         if (relX >= TRACK_X && relX < TRACK_X + TRACK_W && relY >= TRACK_Y && relY < TRACK_Y + TRACK_H) {
             dragging = true;
+            lastSentScroll = container2.getScrollOffset();
             updateDrag(mouseY);
             return;
         }
@@ -222,7 +229,8 @@ public class GuiBufferView extends GuiContainer {
         int cell = cellAt(relX, relY);
         if (cell >= 0) {
             PacketHandler.INSTANCE.sendToServer(
-                    new PktBufferViewClick(container2.getPos(), cell, mouseButton, isShiftKeyDown()));
+                    new PktBufferViewClick(container2.getPos(), container2.windowId, container2.getWindowRevision(),
+                            cell, mouseButton, isShiftKeyDown()));
             return;
         }
         super.mouseClicked(mouseX, mouseY, mouseButton);
@@ -254,7 +262,7 @@ public class GuiBufferView extends GuiContainer {
         int offset = MathHelper.clamp(row * ContainerBufferView.COLS, 0, maxOffset);
         if (offset != lastSentScroll) {
             lastSentScroll = offset;
-            PacketHandler.INSTANCE.sendToServer(new PktBufferViewScroll(container2.getPos(), offset));
+            PacketHandler.INSTANCE.sendToServer(new PktBufferViewScroll(container2.getPos(), container2.windowId, offset));
         }
     }
 
@@ -280,7 +288,8 @@ public class GuiBufferView extends GuiContainer {
         int offset = container2.getScrollOffset() + (wheel > 0 ? -1 : 1) * ContainerBufferView.COLS;
         offset = MathHelper.clamp(offset, 0, maxOffset);
         if (offset != container2.getScrollOffset()) {
-            PacketHandler.INSTANCE.sendToServer(new PktBufferViewScroll(container2.getPos(), offset));
+            lastSentScroll = offset;
+            PacketHandler.INSTANCE.sendToServer(new PktBufferViewScroll(container2.getPos(), container2.windowId, offset));
         }
     }
 

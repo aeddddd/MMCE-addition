@@ -1,5 +1,6 @@
 package com.github.aeddddd.mmceaddition.gui;
 
+import com.github.aeddddd.mmceaddition.util.FluidVariant;
 import com.github.aeddddd.mmceaddition.network.PacketHandler;
 import com.github.aeddddd.mmceaddition.network.PktBufferViewSync;
 import com.github.aeddddd.mmceaddition.util.ItemVariant;
@@ -33,7 +34,7 @@ import java.util.Map;
  * 以滚动网格形式查看与存取内部 Long 缓冲。
  * <p>
  * 网格内容（物品/流体条目 + Long 数量）不参与原版槽位同步：
- * 服务端按滚动窗口（{@link #VISIBLE} 格）计算快照哈希，变化时经
+ * 服务端按缓冲版本和滚动偏移维护窗口（{@link #VISIBLE} 格），变化时经
  * {@link PktBufferViewSync} 推送可见窗口内容；点击与滚动分别经
  * PktBufferViewClick / PktBufferViewScroll 上行，服务端权威执行。
  * 玩家背包仍为原版槽位，shift 点击背包物品直接存入物品缓冲。
@@ -56,8 +57,12 @@ public class ContainerBufferView extends Container {
     /** 网络能源显示值（仅 hasViewEnergy 时有意义）。 */
     private long energy = 0;
 
-    /** 上次同步的窗口哈希；Long.MIN_VALUE 表示尚未发送过。 */
-    private long lastSyncHash = Long.MIN_VALUE;
+    private long itemVersion = -1, fluidVersion = -1;
+    private int sentOffset = -1;
+    private long windowRevision;
+    private List<Entry> entries = java.util.Collections.emptyList();
+
+    public long getWindowRevision() { return windowRevision; }
 
     /** 客户端窗口条目缓存（长度 VISIBLE，null 为空格）。 */
     private final List<Entry> clientEntries = new ArrayList<>(VISIBLE);
@@ -112,7 +117,8 @@ public class ContainerBufferView extends Container {
     }
 
     /** 客户端：应用服务端推送的窗口内容。 */
-    public void setClientWindow(int scrollOffset, int totalEntries, long energy, List<Entry> entries) {
+    public void setClientWindow(long revision, int scrollOffset, int totalEntries, long energy, List<Entry> entries) {
+        this.windowRevision = revision;
         this.scrollOffset = scrollOffset;
         this.totalEntries = totalEntries;
         this.energy = energy;
@@ -127,7 +133,7 @@ public class ContainerBufferView extends Container {
 
     @Override
     public boolean canInteractWith(@Nonnull EntityPlayer playerIn) {
-        return tile.getWorld().getTileEntity(tile.getPos()) == tile
+        return playerIn.world == tile.getWorld() && !tile.isInvalid() && tile.getWorld().getTileEntity(tile.getPos()) == tile
                 && playerIn.getDistanceSq(tile.getPos().add(0.5, 0.5, 0.5)) <= 64.0;
     }
 
@@ -144,27 +150,29 @@ public class ContainerBufferView extends Container {
         /** ITEM：单件模板堆。 */
         public final ItemStack stack;
         /** FLUID：流体类型。 */
+        public final FluidVariant variant;
         public final Fluid fluid;
         public final long amount;
         /** 排序键，保证列表顺序稳定（滚动位置不随数量波动）。 */
         final String sortKey;
 
-        private Entry(int type, ItemStack stack, Fluid fluid, long amount, String sortKey) {
+        private Entry(int type, ItemStack stack, FluidVariant fluid, long amount, String sortKey) {
             this.type = type;
             this.stack = stack;
-            this.fluid = fluid;
+            this.variant = fluid;
+            this.fluid = fluid == null ? null : fluid.fluid;
             this.amount = amount;
             this.sortKey = sortKey;
         }
 
         static Entry item(ItemVariant variant, long amount) {
             ItemStack single = variant.toSingleStack();
-            String key = single.getItem().getRegistryName() + "#" + single.getMetadata();
+            String key = single.getItem().getRegistryName() + "#" + single.getMetadata() + ":" + single.getTagCompound();
             return new Entry(ITEM, single, null, amount, key);
         }
 
-        static Entry fluid(Fluid fluid, long amount) {
-            return new Entry(FLUID, ItemStack.EMPTY, fluid, amount, "f:" + fluid.getName());
+        public static Entry fluid(FluidVariant fluid, long amount) {
+            return new Entry(FLUID, ItemStack.EMPTY, fluid, amount, "f:" + fluid);
         }
 
         /** 客户端反序列化用：物品条目。 */
@@ -175,7 +183,7 @@ public class ContainerBufferView extends Container {
 
         /** 客户端反序列化用：流体条目。 */
         public static Entry clientFluid(Fluid fluid, long amount) {
-            return new Entry(FLUID, ItemStack.EMPTY, fluid, amount, "");
+            return fluid(new FluidVariant(fluid, null), amount);
         }
     }
 
@@ -196,7 +204,7 @@ public class ContainerBufferView extends Container {
         LongFluidBuffer fb = provider.getViewFluidBuffer();
         if (fb != null) {
             List<Entry> fluids = new ArrayList<>();
-            for (Map.Entry<Fluid, Long> e : fb.snapshot().entrySet()) {
+            for (Map.Entry<FluidVariant, Long> e : fb.variants().entrySet()) {
                 if (e.getValue() > 0) {
                     fluids.add(Entry.fluid(e.getKey(), e.getValue()));
                 }
@@ -215,7 +223,7 @@ public class ContainerBufferView extends Container {
 
     /** 客户端经滚动包请求偏移；服务端钳制后由 detectAndSendChanges 推送新窗口。 */
     public void handleScroll(int offset) {
-        scrollOffset = Math.max(0, Math.min(maxScrollOffset(totalEntries), offset));
+        scrollOffset = Math.max(0, Math.min(maxScrollOffset(totalEntries), offset)) / COLS * COLS;
     }
 
     // ==================== 同步 ====================
@@ -226,32 +234,26 @@ public class ContainerBufferView extends Container {
         if (player.world.isRemote) {
             return;
         }
-        List<Entry> entries = buildEntries();
+        LongItemBuffer items = provider.getViewItemBuffer();
+        LongFluidBuffer fluids = provider.getViewFluidBuffer();
+        long iv = items == null ? 0 : items.revision();
+        long fv = fluids == null ? 0 : fluids.revision();
+        long currentEnergy = provider.hasViewEnergy() ? provider.getViewEnergy() : 0;
+        boolean changed = iv != itemVersion || fv != fluidVersion;
+        if (!changed && sentOffset == scrollOffset && energy == currentEnergy) return;
+        if (changed) {
+            entries = buildEntries();
+            itemVersion = iv;
+            fluidVersion = fv;
+        }
         totalEntries = entries.size();
         int maxScroll = maxScrollOffset(totalEntries);
         if (scrollOffset > maxScroll) {
             scrollOffset = maxScroll;
         }
-        energy = provider.hasViewEnergy() ? provider.getViewEnergy() : 0;
-
-        // 可见窗口哈希：内容/滚动/总数/能源任一变化即重推
-        long hash = 1125899906842597L;
-        hash = 31 * hash + scrollOffset;
-        hash = 31 * hash + totalEntries;
-        hash = 31 * hash + energy;
-        for (int i = 0; i < VISIBLE; i++) {
-            int idx = scrollOffset + i;
-            Entry e = idx < entries.size() ? entries.get(idx) : null;
-            hash = 31 * hash + (e == null ? 0 : e.type);
-            if (e != null) {
-                hash = 31 * hash + e.sortKey.hashCode();
-                hash = 31 * hash + e.amount;
-            }
-        }
-        if (hash == lastSyncHash) {
-            return;
-        }
-        lastSyncHash = hash;
+        energy = currentEnergy;
+        if (changed || sentOffset != scrollOffset) windowRevision++;
+        sentOffset = scrollOffset;
 
         List<Entry> window = new ArrayList<>(VISIBLE);
         for (int i = 0; i < VISIBLE; i++) {
@@ -261,7 +263,7 @@ public class ContainerBufferView extends Container {
             }
             window.add(entries.get(idx));
         }
-        PktBufferViewSync pkt = new PktBufferViewSync(scrollOffset, totalEntries, energy, window);
+        PktBufferViewSync pkt = new PktBufferViewSync(windowId, windowRevision, scrollOffset, totalEntries, energy, window);
         for (IContainerListener listener : listeners) {
             if (listener instanceof EntityPlayerMP) {
                 PacketHandler.INSTANCE.sendTo(pkt, (EntityPlayerMP) listener);
@@ -279,15 +281,16 @@ public class ContainerBufferView extends Container {
      *   <li>空光标点击物品格：左键取一组 / 右键半组，shift 直接入背包</li>
      * </ul>
      */
-    public void handleCellClick(int cell, int button, boolean shift, EntityPlayer clicker) {
-        if (cell < 0 || cell >= VISIBLE || clicker != player) {
+    public void handleCellClick(long revision, int cell, int button, boolean shift, EntityPlayer clicker) {
+        if (cell < 0 || cell >= VISIBLE || clicker != player || clicker.isSpectator() || (button != 0 && button != 1)) {
             return;
         }
         LongItemBuffer ib = provider.getViewItemBuffer();
         LongFluidBuffer fb = provider.getViewFluidBuffer();
 
-        List<Entry> entries = buildEntries();
-        int idx = scrollOffset + cell;
+        // 数量变动不改变目标；始终对上次显示的变体操作，不能按新列表下标取物。
+        if (sentOffset != scrollOffset || windowRevision != revision) return;
+        int idx = sentOffset + cell;
         Entry entry = idx < entries.size() ? entries.get(idx) : null;
 
         ItemStack cursor = clicker.inventory.getItemStack();
@@ -296,21 +299,20 @@ public class ContainerBufferView extends Container {
         // 1) 流体容器交互（仅当该仓室有流体缓冲）
         if (fb != null && cursorFluid != null) {
             FluidStack contained = cursorFluid.drain(Integer.MAX_VALUE, false);
-            boolean modified;
-            if (contained != null && contained.amount > 0) {
-                FluidActionResult result = FluidUtil.tryEmptyContainer(cursor,
-                        new BufferFluidHandler(fb, null), Integer.MAX_VALUE, clicker, true);
-                modified = applyFluidResult(clicker, result);
-            } else {
-                Fluid filter = entry != null && entry.type == Entry.FLUID ? entry.fluid : null;
-                if (fb.isEmpty() && filter == null) {
-                    return;
+            FluidActionResult result;
+            // Forge 先模拟再执行。两步之间机器不能抽走流体，否则桶的容量校验会过期。
+            synchronized (fb) {
+                if (contained != null && contained.amount > 0) {
+                    result = FluidUtil.tryEmptyContainer(cursor,
+                            new BufferFluidHandler(fb, null), Integer.MAX_VALUE, clicker, true);
+                } else {
+                    FluidVariant filter = entry != null && entry.type == Entry.FLUID ? entry.variant : null;
+                    if (fb.isEmpty()) return;
+                    result = FluidUtil.tryFillContainer(cursor,
+                            new BufferFluidHandler(fb, filter), Integer.MAX_VALUE, clicker, true);
                 }
-                FluidActionResult result = FluidUtil.tryFillContainer(cursor,
-                        new BufferFluidHandler(fb, filter), Integer.MAX_VALUE, clicker, true);
-                modified = applyFluidResult(clicker, result);
             }
-            if (modified) {
+            if (applyFluidResult(clicker, result)) {
                 provider.onViewBufferModified();
                 tile.markDirty();
             }
@@ -325,11 +327,11 @@ public class ContainerBufferView extends Container {
             if (button == 1) {
                 ItemStack one = cursor.copy();
                 one.setCount(1);
-                if (ib.insert(one).isEmpty()) {
+                if (provider.insertViewItem(one).isEmpty()) {
                     cursor.shrink(1);
                 }
             } else {
-                ItemStack remainder = ib.insert(cursor);
+                ItemStack remainder = provider.insertViewItem(cursor);
                 clicker.inventory.setItemStack(remainder);
             }
             provider.onViewBufferModified();
@@ -343,10 +345,10 @@ public class ContainerBufferView extends Container {
         }
         int maxStack = Math.max(1, entry.stack.getMaxStackSize());
         long shown = Math.min(entry.amount, maxStack);
-        long want = button == 0 ? shown : Math.max(1, (shown + 1) / 2);
+        int want = (int) (button == 0 ? shown : Math.max(1, (shown + 1) / 2));
         if (shift) {
             // shift：直接合并入背包，放不下的退回缓冲
-            long taken = ib.extract(new ItemVariant(entry.stack), maxStack);
+            long taken = provider.extractViewItem(new ItemVariant(entry.stack), maxStack);
             if (taken <= 0) {
                 return;
             }
@@ -354,10 +356,11 @@ public class ContainerBufferView extends Container {
             out.setCount((int) taken);
             mergeItemStack(out, 0, 36, false);
             if (!out.isEmpty()) {
-                ib.insert(out);
+                ItemStack rest = provider.insertViewItem(out);
+                if (!rest.isEmpty()) clicker.dropItem(rest, false);
             }
         } else {
-            long taken = ib.extract(new ItemVariant(entry.stack), want);
+            long taken = provider.extractViewItem(new ItemVariant(entry.stack), want);
             if (taken <= 0) {
                 return;
             }
@@ -379,9 +382,9 @@ public class ContainerBufferView extends Container {
             clicker.inventory.setItemStack(result.getResult());
         } else {
             cursor.shrink(1);
-            if (!clicker.inventory.addItemStackToInventory(result.getResult())) {
-                clicker.dropItem(result.getResult(), false);
-            }
+            ItemStack rest = result.getResult();
+            clicker.inventory.addItemStackToInventory(rest);
+            if (!rest.isEmpty()) clicker.dropItem(rest, false);
         }
         return true;
     }
@@ -391,9 +394,21 @@ public class ContainerBufferView extends Container {
     /**
      * 背包槽 shift 点击：物品直接存入物品缓冲（无物品缓冲的仓室不响应）。
      */
-    @Nonnull
     @Override
+    public ItemStack slotClick(int slot, int button, net.minecraft.inventory.ClickType type, EntityPlayer clicker) {
+        if (type == net.minecraft.inventory.ClickType.QUICK_MOVE) {
+            if (!clicker.world.isRemote) {
+                transferStackInSlot(clicker, slot);
+                BufferClicks.sync(this, clicker);
+            }
+            return ItemStack.EMPTY;
+        }
+        return super.slotClick(slot, button, type, clicker);
+    }
+
+    @Nonnull @Override
     public ItemStack transferStackInSlot(EntityPlayer playerIn, int index) {
+        if (playerIn != player || playerIn.world.isRemote || index < 0 || index >= inventorySlots.size()) return ItemStack.EMPTY;
         Slot slot = inventorySlots.get(index);
         if (slot == null || !slot.getHasStack()) {
             return ItemStack.EMPTY;
@@ -404,7 +419,7 @@ public class ContainerBufferView extends Container {
         }
         ItemStack stack = slot.getStack();
         int before = stack.getCount();
-        ItemStack remainder = ib.insert(stack);
+        ItemStack remainder = provider.insertViewItem(stack);
         int inserted = before - (remainder.isEmpty() ? 0 : remainder.getCount());
         if (inserted <= 0) {
             return ItemStack.EMPTY;
@@ -431,16 +446,16 @@ public class ContainerBufferView extends Container {
 
         private final LongFluidBuffer buffer;
         @Nullable
-        private final Fluid filter;
+        private final FluidVariant filter;
 
-        BufferFluidHandler(LongFluidBuffer buffer, @Nullable Fluid filter) {
+        BufferFluidHandler(LongFluidBuffer buffer, @Nullable FluidVariant filter) {
             this.buffer = buffer;
             this.filter = filter;
         }
 
         @Override
         public int fill(FluidStack resource, boolean doFill) {
-            if (resource == null || (filter != null && resource.getFluid() != filter)) {
+            if (resource == null || (filter != null && !filter.matches(resource))) {
                 return 0;
             }
             return buffer.fill(resource, doFill);
@@ -449,25 +464,26 @@ public class ContainerBufferView extends Container {
         @Nullable
         @Override
         public FluidStack drain(FluidStack resource, boolean doDrain) {
-            if (resource == null || (filter != null && resource.getFluid() != filter)) {
+            if (resource == null || (filter != null && !filter.matches(resource))) {
                 return null;
             }
-            long taken = Math.min(buffer.getAmount(resource.getFluid()), resource.amount);
+            FluidVariant key = new FluidVariant(resource);
+            long taken = Math.min(buffer.getAmount(key), resource.amount);
             if (taken <= 0) {
                 return null;
             }
             if (doDrain) {
-                taken = buffer.extract(resource.getFluid(), taken);
+                taken = buffer.extract(key, taken);
             }
-            return new FluidStack(resource.getFluid(), (int) taken);
+            return key.stack((int) taken);
         }
 
         @Nullable
         @Override
         public FluidStack drain(int maxDrain, boolean doDrain) {
-            Fluid target = filter;
+            FluidVariant target = filter;
             if (target == null) {
-                for (Map.Entry<Fluid, Long> e : buffer.snapshot().entrySet()) {
+                for (Map.Entry<FluidVariant, Long> e : buffer.variants().entrySet()) {
                     if (e.getValue() > 0) {
                         target = e.getKey();
                         break;
@@ -484,27 +500,28 @@ public class ContainerBufferView extends Container {
             if (doDrain) {
                 taken = buffer.extract(target, taken);
             }
-            return new FluidStack(target, (int) taken);
+            return target.stack((int) taken);
         }
 
         @Override
         public IFluidTankProperties[] getTankProperties() {
             final FluidStack contents;
-            Fluid first = null;
+            FluidVariant first = null;
             long amount = 0;
-            for (Map.Entry<Fluid, Long> e : buffer.snapshot().entrySet()) {
+            for (Map.Entry<FluidVariant, Long> e : buffer.variants().entrySet()) {
+                if (filter != null && !filter.equals(e.getKey())) continue;
                 if (e.getValue() > 0) {
                     first = e.getKey();
                     amount = e.getValue();
                     break;
                 }
             }
-            contents = first == null ? null : new FluidStack(first, (int) Math.min(amount, Integer.MAX_VALUE));
+            contents = first == null ? null : first.stack((int) Math.min(amount, Integer.MAX_VALUE));
             return new IFluidTankProperties[]{new IFluidTankProperties() {
                 @Nullable
                 @Override
                 public FluidStack getContents() {
-                    return contents;
+                    return contents == null ? null : contents.copy();
                 }
 
                 @Override

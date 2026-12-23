@@ -80,7 +80,7 @@ public class TOPCompatibility {
                 long total = bus.getBufferedAmount();
                 if (total > 0) {
                     addBufferLine(info, "top.mmceaddition.buffered_items",
-                            bus.getItemBuffer().snapshot().size(), total, "top.mmceaddition.unit_items");
+                            bus.getItemBuffer().size(), total, "top.mmceaddition.unit_items");
                 }
             } else if (te instanceof TileMEAsyncFluidOutputHatch) {
                 TileMEAsyncFluidOutputHatch hatch = (TileMEAsyncFluidOutputHatch) te;
@@ -88,7 +88,7 @@ public class TOPCompatibility {
                 long total = hatch.getBufferedAmount();
                 if (total > 0) {
                     addBufferLine(info, "top.mmceaddition.buffered_fluids",
-                            hatch.getFluidBuffer().snapshot().size(), total, "top.mmceaddition.unit_mb");
+                            hatch.getFluidBuffer().size(), total, "top.mmceaddition.unit_mb");
                 }
             } else if (te instanceof TileMEPatternAssembly) {
                 TileMEPatternAssembly assembly = (TileMEPatternAssembly) te;
@@ -111,12 +111,12 @@ public class TOPCompatibility {
                 long items = assembly.getBufferedItemAmount();
                 if (items > 0) {
                     addBufferLine(info, "top.mmceaddition.buffered_items",
-                            assembly.getItemBuffer().snapshot().size(), items, "top.mmceaddition.unit_items");
+                            assembly.getItemBuffer().size(), items, "top.mmceaddition.unit_items");
                 }
                 long fluids = assembly.getBufferedFluidAmount();
                 if (fluids > 0) {
                     addBufferLine(info, "top.mmceaddition.buffered_fluids",
-                            assembly.getFluidBuffer().snapshot().size(), fluids, "top.mmceaddition.unit_mb");
+                            assembly.getFluidBuffer().size(), fluids, "top.mmceaddition.unit_mb");
                 }
                 long energy = assembly.getNetworkEnergy();
                 if (energy > 0) {
@@ -127,12 +127,12 @@ public class TOPCompatibility {
                 long items = assembly.getBufferedItemAmount();
                 if (items > 0) {
                     addBufferLine(info, "top.mmceaddition.buffered_items",
-                            assembly.getItemBuffer().snapshot().size(), items, "top.mmceaddition.unit_items");
+                            assembly.getItemBuffer().size(), items, "top.mmceaddition.unit_items");
                 }
                 long fluids = assembly.getBufferedFluidAmount();
                 if (fluids > 0) {
                     addBufferLine(info, "top.mmceaddition.buffered_fluids",
-                            assembly.getFluidBuffer().snapshot().size(), fluids, "top.mmceaddition.unit_mb");
+                            assembly.getFluidBuffer().size(), fluids, "top.mmceaddition.unit_mb");
                 }
             } else if (te instanceof TileVirtualAssembler) {
                 TileVirtualAssembler assembler = (TileVirtualAssembler) te;

@@ -16,13 +16,30 @@ buildscript {
     }
 }
 
-// 应用 ForgeGradle 插件。
-apply plugin: 'net.minecraftforge.gradle.forge'
+// 旧版 ForgeGradle 的下载缓存可能被清理，而已经解压、反混淆的开发包仍在。
+// 仅在离线编译且具备完整开发包时复用它；运行游戏仍走 ForgeGradle 的正常流程。
+def mcCache = new File(gradle.gradleUserHomeDir, 'caches/minecraft')
+def modules = new File(gradle.gradleUserHomeDir, 'caches/modules-2/files-2.1')
+def forgeVersion = '1.12.2-14.23.5.2847'
+def forgeDir = new File(mcCache, "net/minecraftforge/forge/$forgeVersion")
+def forgeBin = new File(forgeDir, "stable/39/forgeBin-${forgeVersion}.jar")
+def mcp = new File(mcCache, 'de/oceanlabs/mcp/mcp_stable/39')
+def srgs = new File(mcp, '1.12.2/srgs')
+def localMods = ['ModularMachinery-CE-2.3.2', 'ae2-uel-v0.56.7', 'ae2fc-2.7.10-unofficial',
+                 'geckolib-forge-1.12.2-3.0.30', 'HadEnoughItems_1.12.2-4.29.15']
+def deobf = new File(mcCache, 'deobfedDeps/deobf')
+def cachedMods = localMods.collect { new File(deobf, "$it/${it}-.jar") }
+cachedMods.add(new File(deobf, 'maven/modrinth/Eyw0UxEx/VYorc4gX/Eyw0UxEx-VYorc4gX.jar'))
+def manifests = [new File(mcCache, 'versionJsons/1.12.2.json'), new File(forgeDir, 'unpacked/dev.json')]
+def cachedBuild = gradle.startParameter.offline && !hasProperty('forceForgeGradle') &&
+        !gradle.startParameter.taskNames.any { it.contains('runClient') || it.contains('runServer') } &&
+        (cachedMods + manifests + [forgeBin, new File(srgs,'mcp-srg.srg')]).every { it.isFile() }
+apply plugin: cachedBuild ? 'java' : 'net.minecraftforge.gradle.forge'
 
 // 模组版本、Maven 坐标、构建产物名。
 // 这里的 version 是本模组版本号的唯一来源；MMCEAddition.VERSION 必须与之保持一致，
 // 由文件末尾的 verifyVersionConsistency 任务在编译前强制校验。
-version = '1.4.6'
+version = '1.4.9'
 group = 'com.github.aeddddd'
 archivesBaseName = 'MMCE-addition'
 
@@ -41,9 +58,9 @@ tasks.withType(JavaCompile) {
 }
 
 // ForgeGradle 配置块。
-minecraft {
+if (!cachedBuild) minecraft {
     // Forge 版本：1.12.2-14.23.5.2847 是 1.12.2 的推荐版本之一。
-    version = '1.12.2-14.23.5.2847'
+    version = forgeVersion
     // MCP 映射表版本，stable_39 是 1.12.2 的常用稳定映射。
     mappings = 'stable_39'
     // 运行目录，./gradlew runClient 会在这里生成客户端运行环境。
@@ -64,40 +81,74 @@ repositories {
     maven { url = 'https://api.modrinth.com/maven' }
 }
 
+def cachedJar = { id ->
+    def (g, a, v) = id.split(':')
+    fileTree(new File(modules, "$g/$a/$v")) { include "*/$a-${v}.jar" }
+}
+def localJar = { name ->
+    [findProperty('integrationLibs'), 'libs', '../AE2Enhanced/libs', '../AE2Enhanced/libs-unused',
+     '../AE2Enhanced - ae2s/libs'].findAll { it }.collect { file("$it/$name") }.find { it.isFile() }
+}
 dependencies {
-    // MMCE 与 AE2UEL 本地依赖，使用 deobfCompile 反混淆。
-    // deobfCompile 是 ForgeGradle 提供的配置，会把 JAR 反混淆为开发环境可读的名称。
-    deobfCompile name: 'ModularMachinery-CE-2.3.2'
-    deobfCompile name: 'ae2-uel-v0.56.7'
-    // AE2 Fluid Crafting：仅编译期引用其流体假物品 API（FakeFluids/FakeItemRegister），
-    // 运行时为可选软依赖，代码中通过 Loader.isModLoaded("ae2fc") 保护。
-    deobfCompile name: 'ae2fc-2.7.10-unofficial'
-    // GeckoLib：MMCE-CE 的传递依赖（TileMultiblockMachineController 实现了 IAnimatable），
-    // 编译期需要它来解析控制器类层次。
-    deobfCompile name: 'geckolib-forge-1.12.2-3.0.30'
-    // HadEnoughItems（JEI 的 1.12.2 分支）：虚拟装配台配方列表（@JEIPlugin 仅在 HEI 存在时加载，天然软依赖）
-    deobfCompile name: 'HadEnoughItems_1.12.2-4.29.15'
-    // The One Probe：仓室状态信息展示（Eyw0UxEx = theoneprobe 1.12-1.4.28，运行时为软依赖，
-    // 通过 IMC 注册 Provider，未安装时回调类不会被加载）
-    deobfCompile 'maven.modrinth:Eyw0UxEx:VYorc4gX'
+    if (cachedBuild) {
+        logger.lifecycle('使用离线 Forge 开发包及同版本反混淆依赖')
+        def ids = manifests.collectMany { new groovy.json.JsonSlurper().parse(it).libraries.name }.unique()
+        compile files(forgeBin, cachedMods, ids.collect { cachedJar(it) }, cachedJar('com.google.code.findbugs:jsr305:3.0.2'))
+    } else {
+        localMods.each { deobfCompile name: it }
+        deobfCompile 'maven.modrinth:Eyw0UxEx:VYorc4gX'
+    }
 
     // 可选集成的编译期依赖：Thaumcraft / Botania / Astral Sorcery
     // （网络资源 provider 继承其 Tile 基类；运行时为软依赖，经 Loader.isModLoaded 条件加载，
     //   与 AE2Enhanced 侧 compileOnly files(...) 的处理方式一致）
-    compileOnly files('../AE2Enhanced/libs/Thaumcraft-1.12.2-6.1.BETA26.jar')
-    compileOnly files('../AE2Enhanced/libs/Botania r1.10-364.4.jar')
-    compileOnly files('../AE2Enhanced/libs-unused/astralsorcery-1.12.2-1.10.27.jar')
+    ['Thaumcraft-1.12.2-6.1.BETA26.jar', 'Botania r1.10-364.4.jar', 'astralsorcery-1.12.2-1.10.27.jar',
+     '!mixinbooter-10.6.jar'].each { name ->
+        compileOnly files(localJar(name) ?: file("libs/$name"))
+    }
 
     // Mixin 编译期依赖（运行时由 MixinBooter 提供）。
     // compileOnly 表示编译时需要，但不会打包进最终产物。
-    compileOnly 'org.spongepowered:mixin:0.8.7'
-    // annotationProcessor 让 Mixin 注解处理器在编译时处理 @Mixin 注解。
-    annotationProcessor 'org.spongepowered:mixin:0.8.7:processor'
+    def processor = localJar('mixin-0.8.7-processor.jar') ?: file('../AE2Enhanced1.20.1/libs/mixin-0.8.7-processor.jar')
+    if (gradle.startParameter.offline && processor.isFile()) {
+        compileOnly files(processor)
+        annotationProcessor files(processor)
+    } else {
+        compileOnly 'org.spongepowered:mixin:0.8.7'
+        annotationProcessor 'org.spongepowered:mixin:0.8.7:processor'
+    }
 
     // 测试框架：JUnit 5。
-    testImplementation 'org.junit.jupiter:junit-jupiter-api:5.10.0'
-    testImplementation 'org.junit.jupiter:junit-jupiter-params:5.10.0'
-    testRuntimeOnly 'org.junit.jupiter:junit-jupiter-engine:5.10.0'
+    if (cachedBuild) {
+        ['org.junit.jupiter:junit-jupiter-api:5.10.0', 'org.junit.jupiter:junit-jupiter-params:5.10.0',
+         'org.junit.jupiter:junit-jupiter-engine:5.10.0', 'org.junit.platform:junit-platform-commons:1.10.0',
+         'org.junit.platform:junit-platform-engine:1.10.0', 'org.junit.platform:junit-platform-launcher:1.10.0',
+         'org.apiguardian:apiguardian-api:1.1.2', 'org.opentest4j:opentest4j:1.3.0'].each { testImplementation cachedJar(it) }
+    } else {
+        testImplementation 'org.junit.jupiter:junit-jupiter-api:5.10.0'
+        testImplementation 'org.junit.jupiter:junit-jupiter-params:5.10.0'
+        testRuntimeOnly 'org.junit.jupiter:junit-jupiter-engine:5.10.0'
+    }
+}
+
+if (cachedBuild) {
+    // 仍使用 ForgeGradle 的 SRG 重混淆任务，开发包与发布包分开，避免增量构建二次处理。
+    jar.destinationDir = file("$buildDir/dev")
+    def developmentJar = jar.archivePath
+    def release = file("$buildDir/libs/${jar.archiveName}")
+    task reobfJar(type: net.minecraftforge.gradle.user.TaskSingleReobf, dependsOn: jar) {
+        setJar(release)
+        setClasspath(sourceSets.main.compileClasspath)
+        setPrimarySrg(new File(srgs, 'mcp-srg.srg'))
+        setFieldCsv(new File(mcp, 'fields.csv'))
+        setMethodCsv(new File(mcp, 'methods.csv'))
+        setExceptorCfg(new File(srgs, 'mcp.exc'))
+        setDeobfFile(forgeBin)
+        inputs.file developmentJar
+        outputs.file release
+        doFirst { project.copy { from developmentJar; into release.parentFile } }
+    }
+    assemble.dependsOn reobfJar
 }
 
 test {
@@ -109,15 +160,12 @@ test {
     // 因此把 ForgeGradle 生成的反混淆副本放到 classpath 最前面（同名类优先取反混淆版）。
     // 副本不存在时（例如尚未执行过反混淆任务）保持原样，测试退化为只覆盖不依赖 MMCE 的类。
     doFirst {
+        if (cachedBuild) return
         def deobfRoot = new File(gradle.gradleUserHomeDir, 'caches/minecraft/deobfedDeps/deobf')
         // 排除未在 dependencies 里声明的 ModularMachinery-CE-2.2.2：构建目标是 2.3.2，
         // 而 2.2.2 按字母序排在前面，会把 2.3.2 的类盖住，让测试对着旧的 MMCE API 跑。
         // 若日后删除 libs/ 中的 2.2.2 jar，本过滤条件自动失效、无需同步。
-        def deobfJars = fileTree('libs') {
-            include '*.jar'
-            exclude 'ModularMachinery-CE-2.2.2*.jar'
-        }.files.collect { raw ->
-            def base = raw.name.replaceFirst(/\.jar$/, '')
+        def deobfJars = localMods.collect { base ->
             new File(deobfRoot, base + '/' + base + '-.jar')
         }.findAll { it.isFile() }
         if (!deobfJars.isEmpty()) {
@@ -131,12 +179,12 @@ test {
 processResources {
     // 定义输入属性，这样当 version 变化时 Gradle 会自动重新处理资源。
     inputs.property 'version', project.version
-    inputs.property 'mcversion', project.minecraft.version
+    inputs.property 'mcversion', '1.12.2'
 
     // 对 mcmod.info 进行变量替换，把 ${version} 和 ${mcversion} 替换为实际值。
     from(sourceSets.main.resources.srcDirs) {
         include 'mcmod.info'
-        expand 'version': project.version, 'mcversion': project.minecraft.version
+        expand 'version': project.version, 'mcversion': '1.12.2'
     }
 
     // 复制其他资源文件（模型、纹理、语言文件等），但不替换变量。
